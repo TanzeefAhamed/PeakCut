@@ -68,7 +68,9 @@ internal static class Program
         var style = settings.DefaultStyle;
         var captionTheme = settings.DefaultCaptionTheme;
         bool hookBanner = settings.HookBanner;
+        bool tiktok61 = false;
         string? outRoot = null;
+        string? resumeDir = null;
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -111,6 +113,12 @@ internal static class Program
                 case "--no-hook":
                     hookBanner = false;
                     break;
+                case "--tiktok-61":
+                    tiktok61 = true;
+                    break;
+                case "--resume" when i + 1 < args.Length:
+                    resumeDir = args[++i];
+                    break;
                 case "--cpu":
                     settings.UseGpu = false;
                     break;
@@ -138,14 +146,16 @@ internal static class Program
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
 
         var lastStage = (Stage)(-1);
+        string lastMsg = "";
         var consoleLock = new object();
         var progress = new Progress<PipelineEvent>(ev =>
         {
             lock (consoleLock)
             {
-                if (ev.Stage != lastStage && ev.State == StageState.Running)
+                if (ev.State == StageState.Running && (ev.Stage != lastStage || (ev.Stage == Stage.Pick && ev.Message != lastMsg)))
                 {
                     lastStage = ev.Stage;
+                    lastMsg = ev.Message;
                     WriteColor($"  ■ {ev.Stage.ToString().ToUpperInvariant(),-11}", ConsoleColor.Cyan, newline: false);
                     Console.WriteLine(ev.Message);
                 }
@@ -164,13 +174,15 @@ internal static class Program
             MaxClips = maxClips,
             MinClipSeconds = minSec,
             MaxClipSeconds = maxSec,
+            MonetizeOnTikTok61Plus = tiktok61,
             Layout = layout,
             Platform = platform,
             Style = style,
             CaptionTheme = captionTheme,
             AnalyseFirstMinutes = firstMinutes,
             HookBanner = hookBanner,
-            OutputRoot = outRoot
+            OutputRoot = outRoot,
+            ResumeProjectDir = resumeDir
         }, settings, progress, cts.Token);
 
         Console.WriteLine();

@@ -31,6 +31,7 @@ public partial class MainWindow : Window
     private readonly Stopwatch _jobClock = new();
     private readonly DispatcherTimer _playerTimer;
     private readonly Stack<Action> _undoStack = new();
+    private WeightSuggestion? _pendingWeightSuggestion;
 
     public MainWindow()
     {
@@ -281,6 +282,24 @@ public partial class MainWindow : Window
 
     private async Task RunJobAsync(string source)
     {
+        // For very long local videos (>30 min) with an online AI provider, show estimated AI call count upfront
+        if (!Fetcher.LooksLikeUrl(source) && File.Exists(source) && _settings.ActiveProvider != AiProvider.Offline)
+        {
+            try
+            {
+                var info = await Fetcher.ProbeAsync(source);
+                if (info.Duration > 1800)
+                {
+                    int estCalls = CandidateFinder.EstimateAiCalls(info.Duration, hasSpeech: true);
+                    var ok = MessageBox.Show(
+                        $"This video is {(int)(info.Duration / 60)} minutes long.\n\nEstimated AI calls with {AppSettings.Catalog[_settings.ActiveProvider].DisplayName}: about {estCalls} calls (PeakCut sends short low-res clips, never the full source).\n\nContinue?",
+                        "Long Video AI Estimate", MessageBoxButton.YesNo, MessageBoxImage.Information);
+                    if (ok != MessageBoxResult.Yes) return;
+                }
+            }
+            catch { /* probe errors handled in pipeline */ }
+        }
+
         ResetWorkingScreen(source);
         ShowScreen(ScreenWorking);
 
@@ -292,6 +311,7 @@ public partial class MainWindow : Window
         {
             Source = source,
             MaxClips = 2,
+            MonetizeOnTikTok61Plus = TikTok61Check.IsChecked == true,
             Layout = ParseCombo(LayoutCombo, LayoutMode.Auto),
             Platform = ParseCombo(PlatformCombo, TargetPlatform.Auto),
             Style = ParseCombo(StyleCombo, ContentStyle.Auto),
@@ -452,8 +472,48 @@ public partial class MainWindow : Window
         StopPlayer();
         _activeClip = clip;
 
-        StudioClipScore.Text = clip.FormattedScore; // honest X.X / 10 until Phase 2 rubric
-        StudioClipMeta.Text = $"{clip.Duration:0}s · {clip.Layout} framing · Phase 1 score (out of {clip.ScoreScale})";
+        StudioClipScore.Text = clip.FormattedScore;
+        StudioClipMeta.Text = clip.ScoreScale >= 100
+            ? $"{clip.Duration:0}s · {clip.Layout} framing · {clip.MomentType} moment"
+            : $"{clip.Duration:0}s · {clip.Layout} framing · Phase 1 score (out of {clip.ScoreScale})";
+
+        if (clip.Rubric is { } rb)
+        {
+            var w = PlaybookLoader.Load().Weights;
+            RubricHookText.Text = $"Hook {rb.Hook}/{w.Hook}";
+            RubricEmotionText.Text = $"Emotion {rb.Emotion}/{w.Emotion}";
+            RubricStandaloneText.Text = $"Standalone {rb.Standalone}/{w.Standalone}";
+            RubricPayoffText.Text = $"Payoff {rb.Payoff}/{w.Payoff}";
+            RubricShareText.Text = $"Share {rb.Shareability}/{w.Shareability}";
+            RubricPacingText.Text = $"Pacing {rb.Pacing}/{w.Pacing}";
+            StudioRubricGrid.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            StudioRubricGrid.Visibility = Visibility.Collapsed;
+        }
+
+        if (clip.HasOriginalityWarning && !string.IsNullOrWhiteSpace(clip.OriginalityWarning))
+        {
+            StudioOriginalityText.Text = clip.OriginalityWarning;
+            StudioOriginalityBanner.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            StudioOriginalityBanner.Visibility = Visibility.Collapsed;
+        }
+
+        if (!string.IsNullOrWhiteSpace(_currentJob?.SelectionNote))
+        {
+            StudioSelectionNote.Text = _currentJob.SelectionNote;
+            StudioSelectionNote.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            StudioSelectionNote.Visibility = Visibility.Collapsed;
+        }
+
+        RefreshPerformanceInsights();
         StudioClipTitle.Text = clip.Title;
         StudioClipWhy.Text = clip.Why;
         StudioClipHook.Text = clip.Hook;
@@ -663,6 +723,62 @@ public partial class MainWindow : Window
     {
         if (_currentJob != null && Directory.Exists(_currentJob.ProjectDir))
             Process.Start(new ProcessStartInfo("explorer.exe", _currentJob.ProjectDir) { UseShellExecute = true });
+    }
+
+    private void SavePostResults_Click(object sender, RoutedEventArgs e)
+    {
+        if (_currentJob == null || _activeClip == null) return;
+        long.TryParse(PerfViewsBox.Text.Trim(), out var views);
+        double.TryParse(PerfViewedPctBox.Text.Trim(), out var viewedPct);
+        double.TryParse(PerfAvgWatchBox.Text.Trim(), out var avgWatch);
+        long.TryParse(PerfSendsBox.Text.Trim(), out var sends);
+
+        PerformanceStore.SaveEntry(_settings.ResolveLibraryFolder(), new PostPerformanceEntry
+        {
+            ProjectId = _currentJob.Id,
+            ClipIndex = _activeClip.Index,
+            ClipTitle = _activeClip.Title,
+            Platform = _currentJob.Platform,
+            Views = views,
+            ViewedVsSwipedPct = Math.Clamp(viewedPct, 0, 100),
+            AvgPercentWatched = Math.Clamp(avgWatch, 0, 300),
+            Sends = sends,
+            Rubric = _activeClip.Rubric
+        });
+        RefreshPerformanceInsights();
+        HeaderStatus.Text = "Saved post performance results";
+    }
+
+    private void RefreshPerformanceInsights()
+    {
+        var entries = PerformanceStore.LoadAll(_settings.ResolveLibraryFolder());
+        var playbook = PlaybookLoader.Load();
+        _pendingWeightSuggestion = PerformanceStore.SuggestWeightAdjustments(entries, playbook.Weights);
+        if (_pendingWeightSuggestion != null)
+        {
+            PerfInsightsText.Text = _pendingWeightSuggestion.Summary + "\n" + string.Join("\n", _pendingWeightSuggestion.Insights);
+            ApplyWeightsBtn.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            PerfInsightsText.Text = entries.Count == 0
+                ? "Log views, viewed-vs-swiped %, avg % watched, and sends after posting to compare against the rubric."
+                : $"{entries.Count} post(s) logged. Log at least 3 posts with rubric scores to unlock weight suggestions.";
+            ApplyWeightsBtn.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void ApplySuggestedWeights_Click(object sender, RoutedEventArgs e)
+    {
+        if (_pendingWeightSuggestion == null) return;
+        var w = _pendingWeightSuggestion.SuggestedWeights;
+        var res = MessageBox.Show(
+            $"Update your 100-point rubric weights to:\n\nHook {w.Hook} · Emotion {w.Emotion} · Standalone {w.Standalone} · Payoff {w.Payoff} · Shareability {w.Shareability} · Pacing {w.Pacing}\n\nApply these weights?",
+            "Apply Rubric Weight Update", MessageBoxButton.YesNo, MessageBoxImage.Question);
+        if (res != MessageBoxResult.Yes) return;
+        PlaybookLoader.SaveUserApprovedWeights(w);
+        ApplyWeightsBtn.Visibility = Visibility.Collapsed;
+        HeaderStatus.Text = "Updated rubric weights";
     }
 
     // ==================== Library Screen ====================

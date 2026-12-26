@@ -16,4 +16,8 @@
     <PackageReference Include="Whisper.net.Runtime.Vulkan" Version="1.9.6" />
   </ItemGroup>
 
+  <ItemGroup>
+    <None Include="..\..\playbook\*" CopyToOutputDirectory="PreserveNewest" Link="playbook\%(Filename)%(Extension)" />
+  </ItemGroup>
+
 </Project>

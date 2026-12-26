@@ -194,8 +194,12 @@
                                                     <TextBlock Text="Analyse first (minutes, 0 = all)" Style="{StaticResource MetaLabel}" Margin="0,0,0,6"/>
                                                     <TextBox x:Name="MinutesInput" Text="0" Style="{StaticResource FlatTextBox}" Height="36"/>
                                                 </StackPanel>
-                                                <CheckBox x:Name="HookBannerCheck" Content="Include top hook banner" IsChecked="True"
-                                                          Foreground="{StaticResource PaperText}" FontSize="14" VerticalAlignment="Bottom" Margin="0,0,0,6"/>
+                                                <StackPanel VerticalAlignment="Bottom">
+                                                    <CheckBox x:Name="HookBannerCheck" Content="Include top hook banner" IsChecked="True"
+                                                              Foreground="{StaticResource PaperText}" FontSize="14" Margin="0,0,0,6"/>
+                                                    <CheckBox x:Name="TikTok61Check" Content="Monetize on TikTok (61s+ clips)" IsChecked="False"
+                                                              Foreground="{StaticResource PaperText}" FontSize="14"/>
+                                                </StackPanel>
                                             </StackPanel>
                                         </StackPanel>
                                     </Border>
@@ -338,9 +342,9 @@
                                 <ScrollViewer Grid.Column="1" VerticalScrollBarVisibility="Auto">
                                     <StackPanel MaxWidth="560" HorizontalAlignment="Left">
                                         <!-- Score Row -->
-                                        <Grid Margin="0,0,0,18">
+                                        <Grid Margin="0,0,0,12">
                                             <StackPanel>
-                                                <TextBlock x:Name="StudioClipScore" Text="— / 10" FontFamily="{StaticResource SoraFont}"
+                                                <TextBlock x:Name="StudioClipScore" Text="— / 100" FontFamily="{StaticResource SoraFont}"
                                                            FontSize="28" FontWeight="Bold" Foreground="{StaticResource PaperText}"/>
                                                 <TextBlock x:Name="StudioClipMeta" Text="Ready to review" Style="{StaticResource MetaLabel}" Margin="0,4,0,0"/>
                                             </StackPanel>
@@ -351,7 +355,25 @@
                                             </Border>
                                         </Grid>
 
-                                        <Border Height="1" Background="{StaticResource DividerBrush}" Margin="0,0,0,18"/>
+                                        <!-- 100-Point Rubric Breakdown (visible on Phase 2 clips) -->
+                                        <UniformGrid x:Name="StudioRubricGrid" Columns="3" Margin="0,0,0,14" Visibility="Collapsed">
+                                            <TextBlock x:Name="RubricHookText" Style="{StaticResource MetaLabel}" Margin="0,0,8,4"/>
+                                            <TextBlock x:Name="RubricEmotionText" Style="{StaticResource MetaLabel}" Margin="0,0,8,4"/>
+                                            <TextBlock x:Name="RubricStandaloneText" Style="{StaticResource MetaLabel}" Margin="0,0,0,4"/>
+                                            <TextBlock x:Name="RubricPayoffText" Style="{StaticResource MetaLabel}" Margin="0,0,8,0"/>
+                                            <TextBlock x:Name="RubricShareText" Style="{StaticResource MetaLabel}" Margin="0,0,8,0"/>
+                                            <TextBlock x:Name="RubricPacingText" Style="{StaticResource MetaLabel}"/>
+                                        </UniformGrid>
+
+                                        <!-- Originality / Selection Note Banners -->
+                                        <Border x:Name="StudioOriginalityBanner" Visibility="Collapsed" Background="#251F10" BorderBrush="#6B531B"
+                                                BorderThickness="1" CornerRadius="6" Padding="12,10" Margin="0,0,0,14">
+                                            <TextBlock x:Name="StudioOriginalityText" FontSize="13" Foreground="#FDE68A" TextWrapping="Wrap"/>
+                                        </Border>
+                                        <TextBlock x:Name="StudioSelectionNote" Visibility="Collapsed" FontSize="13" Foreground="{StaticResource MutedText}"
+                                                   TextWrapping="Wrap" Margin="0,0,0,14"/>
+
+                                        <Border Height="1" Background="{StaticResource DividerBrush}" Margin="0,0,0,16"/>
 
                                         <!-- Title & Why -->
                                         <TextBlock Text="TITLE" Style="{StaticResource MetaLabel}"/>
@@ -379,7 +401,41 @@
                                         </StackPanel>
 
                                         <TextBlock Text="Shortcuts: Space play/pause · Left/Right seek 5s · Ctrl+Z undo"
-                                                   Style="{StaticResource MetaLabel}" Margin="0,16,0,0"/>
+                                                   Style="{StaticResource MetaLabel}" Margin="0,16,0,16"/>
+
+                                        <!-- Learn from Results (Post-Publish Performance Tracker) -->
+                                        <Expander x:Name="PostResultsExpander" Header="Log post results (learn from real views &amp; sends)"
+                                                  Style="{StaticResource AdvancedExpander}" IsExpanded="False">
+                                            <Border BorderBrush="{StaticResource DividerBrush}" BorderThickness="0,1,0,0" Padding="0,14,0,0" Margin="0,8,0,0">
+                                                <StackPanel>
+                                                    <UniformGrid Columns="2" Margin="0,0,0,10">
+                                                        <StackPanel Margin="0,0,10,8">
+                                                            <TextBlock Text="Views" Style="{StaticResource MetaLabel}" Margin="0,0,0,4"/>
+                                                            <TextBox x:Name="PerfViewsBox" Style="{StaticResource FlatTextBox}" Height="34"/>
+                                                        </StackPanel>
+                                                        <StackPanel Margin="0,0,0,8">
+                                                            <TextBlock Text="Viewed vs Swiped (%)" Style="{StaticResource MetaLabel}" Margin="0,0,0,4"/>
+                                                            <TextBox x:Name="PerfViewedPctBox" Style="{StaticResource FlatTextBox}" Height="34"/>
+                                                        </StackPanel>
+                                                        <StackPanel Margin="0,0,10,0">
+                                                            <TextBlock Text="Avg % Watched" Style="{StaticResource MetaLabel}" Margin="0,0,0,4"/>
+                                                            <TextBox x:Name="PerfAvgWatchBox" Style="{StaticResource FlatTextBox}" Height="34"/>
+                                                        </StackPanel>
+                                                        <StackPanel>
+                                                            <TextBlock Text="Sends / Shares" Style="{StaticResource MetaLabel}" Margin="0,0,0,4"/>
+                                                            <TextBox x:Name="PerfSendsBox" Style="{StaticResource FlatTextBox}" Height="34"/>
+                                                        </StackPanel>
+                                                    </UniformGrid>
+
+                                                    <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                                                        <Button Content="Save Results" Style="{StaticResource SecondaryButton}" Padding="14,7" Click="SavePostResults_Click"/>
+                                                        <Button x:Name="ApplyWeightsBtn" Content="Apply Suggested Weights" Style="{StaticResource PrimaryButton}"
+                                                                Padding="14,7" Margin="10,0,0,0" Visibility="Collapsed" Click="ApplySuggestedWeights_Click"/>
+                                                    </StackPanel>
+                                                    <TextBlock x:Name="PerfInsightsText" Style="{StaticResource MetaLabel}" TextWrapping="Wrap"/>
+                                                </StackPanel>
+                                            </Border>
+                                        </Expander>
                                     </StackPanel>
                                 </ScrollViewer>
                             </Grid>

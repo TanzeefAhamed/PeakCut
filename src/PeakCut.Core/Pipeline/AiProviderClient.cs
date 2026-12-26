@@ -22,16 +22,53 @@ public static class AiProviderClient
         string baseUrl,
         string systemPrompt,
         string userPrompt,
+        CancellationToken ct = default) =>
+        await CompleteMultimodalJsonAsync(provider, apiKey, model, baseUrl, systemPrompt, userPrompt, null, null, ct);
+
+    /// <summary>
+    /// Calls the active provider with automatic rate-limit backoff (429/503) and optional multimodal media
+    /// (inline low-res MP4 for video-capable Gemini models, or sampled JPEG frames for vision models).
+    /// </summary>
+    public static async Task<string> CompleteMultimodalJsonAsync(
+        AiProvider provider,
+        string apiKey,
+        string model,
+        string baseUrl,
+        string systemPrompt,
+        string userPrompt,
+        IReadOnlyList<byte[]>? jpegFrames = null,
+        byte[]? inlineMp4 = null,
         CancellationToken ct = default)
     {
-        return provider switch
+        Exception? last = null;
+        for (int attempt = 0; attempt < 3; attempt++)
         {
-            AiProvider.Gemini => await CallGeminiAsync(apiKey, model, baseUrl, systemPrompt, userPrompt, ct),
-            AiProvider.Anthropic => await CallAnthropicAsync(apiKey, model, baseUrl, systemPrompt, userPrompt, ct),
-            AiProvider.OpenAI or AiProvider.OpenRouter or AiProvider.Groq or AiProvider.Ollama or AiProvider.CustomOpenAi
-                => await CallOpenAiCompatibleAsync(provider, apiKey, model, baseUrl, systemPrompt, userPrompt, ct),
-            _ => throw new InvalidOperationException($"Provider {provider} does not support remote completion.")
-        };
+            using var reqCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            reqCts.CancelAfter(TimeSpan.FromSeconds(90));
+            try
+            {
+                return provider switch
+                {
+                    AiProvider.Gemini => await CallGeminiMultimodalAsync(apiKey, model, baseUrl, systemPrompt, userPrompt, jpegFrames, inlineMp4, reqCts.Token),
+                    AiProvider.Anthropic => await CallAnthropicMultimodalAsync(apiKey, model, baseUrl, systemPrompt, userPrompt, jpegFrames, reqCts.Token),
+                    AiProvider.OpenAI or AiProvider.OpenRouter or AiProvider.Groq or AiProvider.Ollama or AiProvider.CustomOpenAi
+                        => await CallOpenAiMultimodalAsync(provider, apiKey, model, baseUrl, systemPrompt, userPrompt, jpegFrames, reqCts.Token),
+                    _ => throw new InvalidOperationException($"Provider {provider} does not support remote completion.")
+                };
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                last = new ToolException($"{provider} request timed out after 45s.");
+                if (attempt < 2) await Task.Delay(1200, ct);
+            }
+            catch (ToolException ex) when ((ex.Message.Contains("HTTP 429") || ex.Message.Contains("HTTP 503")) && attempt < 2)
+            {
+                last = ex;
+                int delayMs = (int)(1500 * Math.Pow(2, attempt));
+                await Task.Delay(delayMs, ct);
+            }
+        }
+        throw last ?? new ToolException($"{provider} request failed after retries.");
     }
 
     /// <summary>
@@ -304,39 +341,52 @@ public static class AiProviderClient
         return $"{name} error: {Shorten(raw, 130)}";
     }
 
-    private static async Task<string> CallGeminiAsync(
-        string apiKey, string model, string baseUrl, string systemPrompt, string userPrompt, CancellationToken ct)
+    private static async Task<string> CallGeminiMultimodalAsync(
+        string apiKey, string model, string baseUrl, string systemPrompt, string userPrompt,
+        IReadOnlyList<byte[]>? jpegFrames, byte[]? inlineMp4, CancellationToken ct)
     {
         var urlBase = (string.IsNullOrWhiteSpace(baseUrl) ? AppSettings.Catalog[AiProvider.Gemini].DefaultBaseUrl : baseUrl).TrimEnd('/');
         var url = $"{urlBase}/models/{Uri.EscapeDataString(model)}:generateContent?key={Uri.EscapeDataString(apiKey.Trim())}";
 
+        var parts = new List<object> { new { text = userPrompt } };
+        if (inlineMp4 is { Length: > 0 })
+        {
+            parts.Add(new { inline_data = new { mime_type = "video/mp4", data = Convert.ToBase64String(inlineMp4) } });
+        }
+        else if (jpegFrames is { Count: > 0 })
+        {
+            foreach (var jpg in jpegFrames)
+                parts.Add(new { inline_data = new { mime_type = "image/jpeg", data = Convert.ToBase64String(jpg) } });
+        }
+
+        object genConfig = model.StartsWith("gemini-3", StringComparison.OrdinalIgnoreCase)
+            ? new { temperature = 0.4, responseMimeType = "application/json", thinkingConfig = new { thinkingLevel = "LOW" } }
+            : (model.StartsWith("gemini-2.5-flash", StringComparison.OrdinalIgnoreCase)
+                ? new { temperature = 0.4, responseMimeType = "application/json", thinkingConfig = new { thinkingBudget = 0 } }
+                : new { temperature = 0.4, responseMimeType = "application/json" });
+
         object bodyWithSystem = new
         {
             systemInstruction = new { parts = new[] { new { text = systemPrompt } } },
-            contents = new[] { new { role = "user", parts = new[] { new { text = userPrompt } } } },
-            generationConfig = new
-            {
-                temperature = 0.45,
-                responseMimeType = "application/json"
-            }
+            contents = new[] { new { role = "user", parts = parts.ToArray() } },
+            generationConfig = genConfig
         };
 
         using var resp = await Http.PostAsJsonAsync(url, bodyWithSystem, ct);
         var text = await resp.Content.ReadAsStringAsync(ct);
 
-        // Some Gemini/Gemma models reject systemInstruction ("Developer instruction is not enabled for this model")
         if ((int)resp.StatusCode == 400 &&
             (text.Contains("Developer instruction", StringComparison.OrdinalIgnoreCase) ||
              text.Contains("systemInstruction", StringComparison.OrdinalIgnoreCase) ||
+             text.Contains("thinking", StringComparison.OrdinalIgnoreCase) ||
              text.Contains("JSON mode", StringComparison.OrdinalIgnoreCase)))
         {
+            var inlineParts = new List<object> { new { text = $"{systemPrompt}\n\n{userPrompt}" } };
+            inlineParts.AddRange(parts.Skip(1));
             object bodyInline = new
             {
-                contents = new[]
-                {
-                    new { role = "user", parts = new[] { new { text = $"{systemPrompt}\n\n{userPrompt}" } } }
-                },
-                generationConfig = new { temperature = 0.45 }
+                contents = new[] { new { role = "user", parts = inlineParts.ToArray() } },
+                generationConfig = new { temperature = 0.4 }
             };
             using var retryResp = await Http.PostAsJsonAsync(url, bodyInline, ct);
             text = await retryResp.Content.ReadAsStringAsync(ct);
@@ -357,21 +407,36 @@ public static class AiProviderClient
             .GetString() ?? "{}";
     }
 
-    private static async Task<string> CallAnthropicAsync(
-        string apiKey, string model, string baseUrl, string systemPrompt, string userPrompt, CancellationToken ct)
+    private static async Task<string> CallAnthropicMultimodalAsync(
+        string apiKey, string model, string baseUrl, string systemPrompt, string userPrompt,
+        IReadOnlyList<byte[]>? jpegFrames, CancellationToken ct)
     {
         var urlBase = (string.IsNullOrWhiteSpace(baseUrl) ? AppSettings.Catalog[AiProvider.Anthropic].DefaultBaseUrl : baseUrl).TrimEnd('/');
         using var req = new HttpRequestMessage(HttpMethod.Post, $"{urlBase}/messages");
         req.Headers.Add("x-api-key", apiKey.Trim());
         req.Headers.Add("anthropic-version", "2023-06-01");
 
+        var contentBlocks = new List<object>();
+        if (jpegFrames is { Count: > 0 })
+        {
+            foreach (var jpg in jpegFrames)
+            {
+                contentBlocks.Add(new
+                {
+                    type = "image",
+                    source = new { type = "base64", media_type = "image/jpeg", data = Convert.ToBase64String(jpg) }
+                });
+            }
+        }
+        contentBlocks.Add(new { type = "text", text = userPrompt });
+
         var payload = new
         {
             model,
             max_tokens = 4096,
-            temperature = 0.45,
+            temperature = 0.4,
             system = systemPrompt,
-            messages = new[] { new { role = "user", content = userPrompt } }
+            messages = new[] { new { role = "user", content = contentBlocks.ToArray() } }
         };
         req.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
 
@@ -386,8 +451,9 @@ public static class AiProviderClient
         return "{}";
     }
 
-    private static async Task<string> CallOpenAiCompatibleAsync(
-        AiProvider provider, string apiKey, string model, string baseUrl, string systemPrompt, string userPrompt, CancellationToken ct)
+    private static async Task<string> CallOpenAiMultimodalAsync(
+        AiProvider provider, string apiKey, string model, string baseUrl, string systemPrompt, string userPrompt,
+        IReadOnlyList<byte[]>? jpegFrames, CancellationToken ct)
     {
         var urlBase = (string.IsNullOrWhiteSpace(baseUrl) ? AppSettings.Catalog[provider].DefaultBaseUrl : baseUrl).TrimEnd('/');
         using var req = new HttpRequestMessage(HttpMethod.Post, $"{urlBase}/chat/completions");
@@ -399,6 +465,19 @@ public static class AiProviderClient
             req.Headers.Add("X-Title", "PeakCut");
         }
 
+        object userContent;
+        if (jpegFrames is { Count: > 0 })
+        {
+            var items = new List<object> { new { type = "text", text = userPrompt } };
+            foreach (var jpg in jpegFrames)
+                items.Add(new { type = "image_url", image_url = new { url = $"data:image/jpeg;base64,{Convert.ToBase64String(jpg)}" } });
+            userContent = items.ToArray();
+        }
+        else
+        {
+            userContent = userPrompt;
+        }
+
         bool isReasoning = model.StartsWith("o1", StringComparison.OrdinalIgnoreCase)
                            || model.StartsWith("o3", StringComparison.OrdinalIgnoreCase)
                            || model.StartsWith("o4", StringComparison.OrdinalIgnoreCase);
@@ -407,21 +486,21 @@ public static class AiProviderClient
             ? new
             {
                 model,
-                messages = new[]
+                messages = new object[]
                 {
                     new { role = "system", content = systemPrompt },
-                    new { role = "user", content = userPrompt }
+                    new { role = "user", content = userContent }
                 },
                 response_format = new { type = "json_object" }
             }
             : new
             {
                 model,
-                temperature = 0.45,
-                messages = new[]
+                temperature = 0.4,
+                messages = new object[]
                 {
                     new { role = "system", content = systemPrompt },
-                    new { role = "user", content = userPrompt }
+                    new { role = "user", content = userContent }
                 },
                 response_format = new { type = "json_object" }
             };

@@ -234,4 +234,94 @@ public sealed class PipelineTests
         Assert.Equal("gemini-2.5-flash", probe[0]);
         Assert.Equal("gemini-2.5-flash-lite", probe[1]);
     }
+
+    [Fact]
+    public void PlaybookLoader_ClampsRubricScoresEnforcesTikTok61AndFlagsOriginality()
+    {
+        var pb = PlaybookLoader.Load();
+        Assert.Equal(100, pb.Weights.Total);
+
+        var words = new List<Word> { new("Watch", 1, 2), new("this", 2, 3), new("play!", 3, 4) };
+        var tx = Transcriber.Build(words, 120.0);
+
+        var clip = new ClipCandidate
+        {
+            Start = 10, End = 40, Title = "Clutch", Hook = "",
+            Rubric = new RubricBreakdown { Hook = 99, Emotion = 99, Standalone = 99, Payoff = 99, Shareability = 99, Pacing = 99 }
+        };
+        PlaybookLoader.EnforceHardRules(clip, pb, new JobOptions { Source = "v.mp4", HookBanner = false, MonetizeOnTikTok61Plus = true }, tx);
+
+        Assert.Equal(100, clip.Score); // clamped to 25+20+15+15+15+10 = 100
+        Assert.True(clip.Duration >= 61.0); // expanded for TikTok Creator Rewards
+        Assert.True(clip.HasOriginalityWarning); // warned because no written hook banner
+    }
+
+    [Fact]
+    public void VoiceActivityDetector_SplitsSpeechAndHandlesSilence()
+    {
+        int sr = 16000;
+        var silent = new float[sr * 10];
+        Assert.Empty(VoiceActivityDetector.DetectSpeechChunks(silent, sr));
+
+        var audio = new float[sr * 40];
+        // Active speech 2s-10s and 20s-30s
+        for (int i = sr * 2; i < sr * 10; i++) audio[i] = 0.25f * MathF.Sin(i * 0.2f);
+        for (int i = sr * 20; i < sr * 30; i++) audio[i] = 0.25f * MathF.Sin(i * 0.2f);
+        var chunks = VoiceActivityDetector.DetectSpeechChunks(audio, sr, maxChunkSeconds: 12);
+        Assert.Equal(2, chunks.Count);
+    }
+
+    [Fact]
+    public void CandidateFinder_OverlapsChunksAndMergesDuplicates()
+    {
+        var lines = Enumerable.Range(0, 200)
+            .Select(i => new TranscriptLine(i * 5, i * 5 + 4, $"Line {i}", i, i))
+            .ToList();
+        var tx = new Transcript { Words = [], Lines = lines, Duration = 1000 };
+
+        var chunks = CandidateFinder.BuildOverlappingChunks(tx, chunkLen: 480, overlap: 45);
+        Assert.True(chunks.Count >= 3);
+        Assert.True(chunks[0].End > chunks[1].Start); // genuine overlap across boundaries
+
+        var dups = new List<ClipCandidate>
+        {
+            new() { Start = 100, End = 135, Score = 82, SourceSignal = "llm+signals", MomentType = "reaction" },
+            new() { Start = 104, End = 138, Score = 70, SourceSignal = "signals", MomentType = "reaction" },
+            new() { Start = 400, End = 435, Score = 78, SourceSignal = "signals", MomentType = "story" }
+        };
+        var merged = CandidateFinder.MergeAndDeduplicate(dups, tx, 20, 60, maxKeep: 10);
+        Assert.Equal(2, merged.Count);
+    }
+
+    [Fact]
+    public void ClipJudge_SelectsDiverseNonOverlappingTop2()
+    {
+        var ranked = new List<ClipCandidate>
+        {
+            new() { Start = 10, End = 45, Score = 90, MomentType = "reaction" },
+            new() { Start = 15, End = 50, Score = 88, MomentType = "story" },     // overlaps #1 -> skip
+            new() { Start = 100, End = 135, Score = 86, MomentType = "reaction" }, // same type as #1
+            new() { Start = 200, End = 235, Score = 84, MomentType = "humor" }     // distinct type!
+        };
+        var picked = ClipJudge.SelectDiverseTopN(ranked, 2);
+        Assert.Equal(2, picked.Count);
+        Assert.Equal("reaction", picked[0].MomentType);
+        Assert.Equal("humor", picked[1].MomentType);
+    }
+
+    [Fact]
+    public void PerformanceStore_SuggestsBalancedWeightsWithoutMutatingDisk()
+    {
+        var entries = new List<PostPerformanceEntry>
+        {
+            new() { Views = 50000, ViewedVsSwipedPct = 82, AvgPercentWatched = 95, Sends = 900, Rubric = new() { Hook = 24, Emotion = 18, Standalone = 12, Payoff = 13, Shareability = 14, Pacing = 8 } },
+            new() { Views = 40000, ViewedVsSwipedPct = 78, AvgPercentWatched = 90, Sends = 700, Rubric = new() { Hook = 23, Emotion = 17, Standalone = 11, Payoff = 12, Shareability = 13, Pacing = 8 } },
+            new() { Views = 1200, ViewedVsSwipedPct = 38, AvgPercentWatched = 45, Sends = 5, Rubric = new() { Hook = 10, Emotion = 15, Standalone = 14, Payoff = 12, Shareability = 7, Pacing = 9 } },
+            new() { Views = 900, ViewedVsSwipedPct = 32, AvgPercentWatched = 40, Sends = 3, Rubric = new() { Hook = 9, Emotion = 14, Standalone = 14, Payoff = 11, Shareability = 6, Pacing = 9 } }
+        };
+        var sug = PerformanceStore.SuggestWeightAdjustments(entries, new RubricWeights());
+        Assert.NotNull(sug);
+        Assert.Equal(100, sug!.SuggestedWeights.Total);
+        Assert.True(sug.SuggestedWeights.Hook > 25);
+    }
 }

@@ -1,0 +1,29 @@
+{
+  "version": "1.0",
+  "lastVerified": "2026-12-26",
+  "description": "PeakCut 100-point heuristic scoring rubric. Adjustable by the creator — never modified automatically without asking.",
+  "weights": {
+    "hook": 25,
+    "emotion": 20,
+    "standalone": 15,
+    "payoff": 15,
+    "shareability": 15,
+    "pacing": 10
+  },
+  "criteria": {
+    "hook": "First 1 to 3 seconds: starts on the action, a bold claim, a question, or a visible surprise.",
+    "emotion": "Emotion and energy: surprise, awe, anger, laughter, or genuine tension.",
+    "standalone": "Makes sense on its own: a stranger understands it with zero outside stream or video context.",
+    "payoff": "Setup is clearly resolved with a punchline, reaction, reveal, or takeaway before the end.",
+    "shareability": "Worth sending to a friend: relatable, funny, useful, or debatable.",
+    "pacing": "No dead air; visual or verbal energy shifts every few seconds."
+  },
+  "hardRejects": [
+    "Starts mid-sentence or mid-thought without immediate clarity",
+    "Ends before the payoff or cuts off the reaction",
+    "Requires outside context from earlier in the stream to understand",
+    "Likely breaks platform community guidelines",
+    "Contains spoken retakes, false starts, or 'cut / start over' markers"
+  ],
+  "loopEndingRule": "Allow a loop ending ONLY when the final words naturally connect back into the opening line without sounding forced."
+}

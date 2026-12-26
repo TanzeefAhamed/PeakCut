@@ -1,5 +1,7 @@
 using System.Buffers.Binary;
 using System.Text;
+using System.Text.Json;
+using PeakCut.Core.Library;
 using PeakCut.Core.Tools;
 using Whisper.net;
 using Whisper.net.Ggml;
@@ -16,8 +18,9 @@ public sealed class TranscriberOptions
 }
 
 /// <summary>
-/// TRANSCRIBE stage. Runs whisper.cpp locally through Whisper.net (CUDA → Vulkan → CPU).
-/// Audio never leaves the machine. Produces word-level timestamps for captions and clip snapping.
+/// TRANSCRIBE stage. Runs Voice Activity Detection (VAD) + chunked local whisper.cpp transcription
+/// through Whisper.net (CUDA -> Vulkan -> CPU). Caches every chunk atomically to disk so a crash
+/// or cancel on a long VOD resumes right where it stopped.
 /// </summary>
 public static class Transcriber
 {
@@ -59,41 +62,104 @@ public static class Transcriber
 
     public static string? LoadedRuntime => RuntimeOptions.LoadedLibrary?.ToString();
 
-    public static async Task<Transcript> TranscribeAsync(string wavPath, TranscriberOptions o, Action<double, string> progress, CancellationToken ct)
+    public static async Task<Transcript> TranscribeAsync(
+        string wavPath,
+        TranscriberOptions o,
+        Action<double, string> progress,
+        CancellationToken ct,
+        string? cacheDir = null)
     {
+        var samples = ReadWav16kMono(wavPath);
+        var duration = samples.Length / 16000.0;
+
+        // 1. Voice Activity Detection to skip dead silence and split long VODs into resumable <=4-min chunks
+        var speechChunks = VoiceActivityDetector.DetectSpeechChunks(samples, sampleRate: 16000, maxChunkSeconds: 240);
+        if (cacheDir != null)
+        {
+            Directory.CreateDirectory(cacheDir);
+            AtomicFile.WriteJson(Path.Combine(cacheDir, "vad.json"), speechChunks, LibraryStore.JsonOpts);
+        }
+
+        if (speechChunks.Count == 0)
+        {
+            progress(1, "No speech detected (silent or music-only video)");
+            return Build([], duration, o.Language == "auto" ? "und" : o.Language);
+        }
+
         var modelPath = await EnsureModelAsync(o, progress, ct);
         RuntimeOptions.RuntimeLibraryOrder = o.UseGpu
             ? [RuntimeLibrary.Cuda, RuntimeLibrary.Cuda12, RuntimeLibrary.Vulkan, RuntimeLibrary.Cpu, RuntimeLibrary.CpuNoAvx]
             : [RuntimeLibrary.Cpu, RuntimeLibrary.CpuNoAvx];
 
-        var samples = ReadWav16kMono(wavPath);
-        var duration = samples.Length / 16000.0;
-
         using var factory = WhisperFactory.FromPath(modelPath, new WhisperFactoryOptions { UseGpu = o.UseGpu });
-        var builder = factory.CreateBuilder()
-            .WithTokenTimestamps()
-            .SplitOnWord()
-            .WithMaxSegmentLength(1) // one word per segment → word-level timing
-            .WithProgressHandler(p => progress(p / 100.0, $"Transcribing… {p}%"));
-        builder = o.Language == "auto" ? builder.WithLanguageDetection() : builder.WithLanguage(o.Language);
-        await using var processor = builder.Build();
 
-        progress(0, $"Transcribing on {(o.UseGpu ? "GPU" : "CPU")}…");
-        var words = new List<Word>();
+        var allWords = new List<Word>();
         string lang = o.Language;
-        await foreach (var seg in processor.ProcessAsync(samples, ct))
+
+        for (int idx = 0; idx < speechChunks.Count; idx++)
         {
-            var text = seg.Text;
-            if (string.IsNullOrWhiteSpace(text)) continue;
-            if (text.Trim().StartsWith('[') || text.Trim().StartsWith('(')) continue; // [Music], (laughs)
-            lang = seg.Language ?? lang;
-            AppendWord(words, text, seg.Start.TotalSeconds, seg.End.TotalSeconds, seg.Probability);
+            ct.ThrowIfCancellationRequested();
+            var seg = speechChunks[idx];
+            string? chunkCacheFile = cacheDir != null ? Path.Combine(cacheDir, $"tx_chunk_{idx:000}.json") : null;
+
+            if (chunkCacheFile != null && File.Exists(chunkCacheFile))
+            {
+                try
+                {
+                    var cached = JsonSerializer.Deserialize<List<Word>>(File.ReadAllText(chunkCacheFile), LibraryStore.JsonOpts);
+                    if (cached != null)
+                    {
+                        allWords.AddRange(cached);
+                        progress((idx + 1.0) / speechChunks.Count, $"Resumed cached chunk {idx + 1}/{speechChunks.Count}…");
+                        continue;
+                    }
+                }
+                catch { /* re-transcribe if corrupted */ }
+            }
+
+            int startSample = Math.Clamp((int)(seg.Start * 16000), 0, samples.Length);
+            int endSample = Math.Clamp((int)(seg.End * 16000), startSample, samples.Length);
+            if (endSample - startSample < 1600) continue; // <0.1s
+
+            var slice = new float[endSample - startSample];
+            Array.Copy(samples, startSample, slice, 0, slice.Length);
+
+            int chunkIndex = idx;
+            var builder = factory.CreateBuilder()
+                .WithTokenTimestamps()
+                .SplitOnWord()
+                .WithMaxSegmentLength(1)
+                .WithProgressHandler(p =>
+                {
+                    double overall = (chunkIndex + p / 100.0) / speechChunks.Count;
+                    progress(overall, speechChunks.Count > 1
+                        ? $"Transcribing speech chunk {chunkIndex + 1}/{speechChunks.Count} ({p}%)…"
+                        : $"Transcribing speech… {p}%");
+                });
+            builder = o.Language == "auto" ? builder.WithLanguageDetection() : builder.WithLanguage(o.Language);
+            await using var processor = builder.Build();
+
+            var chunkWords = new List<Word>();
+            await foreach (var s in processor.ProcessAsync(slice, ct))
+            {
+                var text = s.Text;
+                if (string.IsNullOrWhiteSpace(text)) continue;
+                var trimmed = text.Trim();
+                if (trimmed.StartsWith('[') || trimmed.StartsWith('(')) continue;
+                lang = s.Language ?? lang;
+                AppendWord(chunkWords, text, seg.Start + s.Start.TotalSeconds, seg.Start + s.End.TotalSeconds, s.Probability);
+            }
+
+            if (chunkCacheFile != null)
+                AtomicFile.WriteJson(chunkCacheFile, chunkWords, LibraryStore.JsonOpts);
+
+            allWords.AddRange(chunkWords);
         }
-        progress(1, $"Transcribed {words.Count} words ({LoadedRuntime ?? "cpu"})");
-        return Build(words, duration, lang);
+
+        progress(1, $"Transcribed {allWords.Count} words across {speechChunks.Count} speech chunk(s) ({LoadedRuntime ?? "cpu"})");
+        return Build(allWords, duration, lang);
     }
 
-    /// <summary>whisper.cpp sometimes splits a word into pieces ("Every", "thing"); glue pieces with no leading space.</summary>
     internal static void AppendWord(List<Word> words, string raw, double start, double end, float prob)
     {
         bool continuation = raw.Length > 0 && !char.IsWhiteSpace(raw[0]) && words.Count > 0;
@@ -108,7 +174,6 @@ public static class Transcriber
         words.Add(new Word(text, start, Math.Max(end, start + 0.05), prob));
     }
 
-    /// <summary>Groups words into sentence-like lines for the LLM and the UI.</summary>
     public static Transcript Build(List<Word> words, double duration, string lang = "en")
     {
         var lines = new List<TranscriptLine>();
@@ -132,7 +197,6 @@ public static class Transcriber
     public static float[] ReadWav16kMono(string path)
     {
         var bytes = File.ReadAllBytes(path);
-        // find "data" chunk
         int pos = 12;
         int dataStart = -1, dataLen = 0;
         while (pos + 8 <= bytes.Length)
