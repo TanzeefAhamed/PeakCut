@@ -1,0 +1,23 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <ProjectReference Include="..\PeakCut.Core\PeakCut.Core.csproj" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <ApplicationIcon>..\..\assets\branding\peakcut.ico</ApplicationIcon>
+    <AssemblyTitle>PeakCut — AI Viral Shorts Studio</AssemblyTitle>
+    <Product>PeakCut</Product>
+    <Version>1.0.0</Version>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Resource Include="..\..\assets\branding\peakcut_icon.png" Link="Assets\peakcut_icon.png" />
+  </ItemGroup>
+
+</Project>
