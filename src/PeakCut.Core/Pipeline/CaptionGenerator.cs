@@ -6,8 +6,8 @@ namespace PeakCut.Core.Pipeline;
 public sealed record CaptionChunk(IReadOnlyList<Word> Words);
 
 /// <summary>
-/// Generates viral 1-to-3-word ASS captions (bold uppercase white with black outline, active word
-/// highlighted in bright yellow) plus an optional top hook banner for the first 3.5 seconds.
+/// Generates viral 1-to-3-word ASS captions in 4 creator-ready themes (ViralYellow, PeakBlue,
+/// CleanMinimal, HormoziGreen) plus an optional top Hook Banner for the first 3.5 seconds.
 /// </summary>
 public static class CaptionGenerator
 {
@@ -15,9 +15,9 @@ public static class CaptionGenerator
         Transcript transcript,
         ClipCandidate clip,
         LayoutMode layout,
-        bool includeHookBanner = true)
+        bool includeHookBanner = true,
+        CaptionTheme theme = CaptionTheme.ViralYellow)
     {
-        // Slice words within [clip.Start, clip.End] and rebase timestamps to 0
         var words = transcript.Words
             .Where(w => w.End > clip.Start + 0.02 && w.Start < clip.End - 0.02)
             .Select(w => w with
@@ -28,10 +28,16 @@ public static class CaptionGenerator
             .ToList();
 
         var chunks = ChunkWords(words, maxWords: 3, maxChars: 18, maxGap: 0.45);
-
-        // Streamer split seam is around y=768 (from top) -> MarginV from bottom ≈ 1080 in 1920 height,
-        // or lower-middle (~520) for TalkingHead/Fit so it clears TikTok/Reels bottom UI.
         int captionMarginV = layout == LayoutMode.Streamer ? 1050 : 480;
+
+        // ASS colors are &H00BBGGRR
+        var (font, fontSize, borderStyle, outline, shadow, activeBgr, uppercase) = theme switch
+        {
+            CaptionTheme.PeakBlue => ("Arial Black", 76, 1, 7, 3, "&H00FF6B2F&", true),      // #2F6BFF electric blue
+            CaptionTheme.HormoziGreen => ("Arial Black", 82, 1, 8, 4, "&H005EE522&", true),  // #22E55E neon green
+            CaptionTheme.CleanMinimal => ("Segoe UI Semibold", 62, 3, 14, 0, "&H0000E5FF&", false), // clean dark pill
+            _ => ("Arial Black", 76, 1, 7, 3, "&H0000E5FF&", true)                          // #FFE500 viral yellow
+        };
 
         var sb = new StringBuilder();
         sb.AppendLine("[Script Info]");
@@ -43,9 +49,9 @@ public static class CaptionGenerator
         sb.AppendLine();
         sb.AppendLine("[V4+ Styles]");
         sb.AppendLine("Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding");
-        // Viral caption: bold uppercase white, thick black outline, subtle shadow
-        sb.AppendLine($"Style: Viral,Arial Black,76,&H00FFFFFF,&H0000E5FF,&H00000000,&H80000000,-1,0,0,0,100,100,1,0,1,7,3,2,60,60,{captionMarginV},1");
-        // Optional hook banner at top (white text on crisp dark box)
+        var backCol = theme == CaptionTheme.CleanMinimal ? "&HC80B0D12" : "&H80000000";
+        var outCol = theme == CaptionTheme.CleanMinimal ? "&HC80B0D12" : "&H00000000";
+        sb.AppendLine($"Style: Viral,{font},{fontSize},&H00FFFFFF,{activeBgr},{outCol},{backCol},-1,0,0,0,100,100,1,0,{borderStyle},{outline},{shadow},2,60,60,{captionMarginV},1");
         sb.AppendLine("Style: Hook,Segoe UI Semibold,50,&H00FFFFFF,&H00FFFFFF,&H00120D0B,&HD8120D0B,-1,0,0,0,100,100,0,0,3,18,0,8,90,90,130,1");
         sb.AppendLine();
         sb.AppendLine("[Events]");
@@ -57,7 +63,6 @@ public static class CaptionGenerator
             sb.AppendLine($"Dialogue: 1,{Fmt(0)},{Fmt(hookEnd)},Hook,,0,0,0,,{{\\fad(120,250)}}{Escape(clip.Hook.Trim())}");
         }
 
-        // Emit one dialogue event per active word in each 1-3 word chunk so the active word pops in bright yellow
         foreach (var chunk in chunks)
         {
             for (int active = 0; active < chunk.Words.Count; active++)
@@ -73,11 +78,12 @@ public static class CaptionGenerator
                 for (int i = 0; i < chunk.Words.Count; i++)
                 {
                     if (i > 0) line.Append(' ');
-                    var upper = Escape(chunk.Words[i].Text.ToUpperInvariant());
+                    var raw = uppercase ? chunk.Words[i].Text.ToUpperInvariant() : chunk.Words[i].Text;
+                    var text = Escape(raw);
                     if (i == active)
-                        line.Append(@"{\c&H0000E5FF&\fscx108\fscy108}").Append(upper).Append(@"{\c&H00FFFFFF&\fscx100\fscy100}");
+                        line.Append($@"{{\c{activeBgr}\fscx108\fscy108}}").Append(text).Append(@"{\c&H00FFFFFF&\fscx100\fscy100}");
                     else
-                        line.Append(upper);
+                        line.Append(text);
                 }
 
                 sb.AppendLine($"Dialogue: 0,{Fmt(t0)},{Fmt(t1)},Viral,,0,0,0,,{line}");

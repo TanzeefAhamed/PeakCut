@@ -95,14 +95,14 @@ public static class ToolLocator
         }
 
         var settings = AppSettings.Load();
-        var hasKey = !string.IsNullOrWhiteSpace(settings.GeminiApiKey)
-                     || !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("GEMINI_API_KEY"))
-                     || !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("GOOGLE_API_KEY"));
+        var meta = AppSettings.Catalog[settings.ActiveProvider];
+        var ok = settings.HasUsableProvider(settings.ActiveProvider);
+        var cfg = settings.GetProviderConfig(settings.ActiveProvider);
         list.Add(new ToolStatus(
-            "Gemini API",
-            hasKey,
-            hasKey ? $"configured ({settings.GeminiModel})" : null,
-            hasKey ? "ready" : "get a free key at aistudio.google.com/apikey (or use Offline mode)"));
+            "AI Brain",
+            ok,
+            ok ? $"{meta.DisplayName} ({cfg.Model})" : null,
+            ok ? "ready" : $"add {meta.DisplayName} API key in AI & API Keys (or switch provider)"));
         return list;
     }
 }

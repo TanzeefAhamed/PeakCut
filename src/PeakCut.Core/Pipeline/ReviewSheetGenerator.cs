@@ -78,9 +78,9 @@ public static class ReviewSheetGenerator
             sb.AppendLine($"        <div class=\"title\">{WebUtility.HtmlEncode(c.Title)}</div>");
             sb.AppendLine($"        <div class=\"hook\">Hook: {WebUtility.HtmlEncode(c.Hook)}</div>");
             sb.AppendLine($"        <div class=\"why\"><b>why</b>{WebUtility.HtmlEncode(c.Why)}</div>");
-            sb.AppendLine($"        <div class=\"caption\">{WebUtility.HtmlEncode(c.Caption)}</div>");
+            sb.AppendLine($"        <div class=\"caption\">{WebUtility.HtmlEncode(c.Caption)}<br/><span style=\"color:#7FB0FF\">{WebUtility.HtmlEncode(c.Hashtags)}</span></div>");
             sb.AppendLine("        <div class=\"actions\">");
-            sb.AppendLine($"          <button onclick=\"copyCap(this)\" data-cap=\"{WebUtility.HtmlEncode(c.Caption)}\">Copy Caption</button>");
+            sb.AppendLine($"          <button onclick=\"copyCap(this)\" data-cap=\"{WebUtility.HtmlEncode($"{c.Title}\n\n{c.Caption}\n\n{c.Hashtags}".Trim())}\">Copy Post Pack</button>");
             sb.AppendLine("          <button class=\"post\" disabled title=\"Watch at least 70% to unlock\">🔒 Locked</button>");
             sb.AppendLine("        </div>");
             sb.AppendLine("      </div>");

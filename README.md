@@ -23,13 +23,21 @@ PeakCut is a native Windows desktop studio and CLI built in **C# / .NET 10** tha
 1. **Audio-First Fetch (`yt-dlp` + `FFmpeg`)** — Drop a local video or paste a YouTube/Twitch link. For links, PeakCut downloads **audio only** first and later downloads only the chosen video sections.
 2. **Private Local Transcription (`Whisper.net`)** — Runs `whisper.cpp` directly on your GPU (CUDA → Vulkan → CPU fallback) with word-level timestamps. Audio never leaves your machine.
 3. **Hype Heat Analysis (`HeatAnalyzer`)** — Scores every second by normalized **audio loudness (RMS)** + **talking speed (words/sec)** and detects peak energy spikes (`1.45x+`).
-4. **AI Viral Moment Picking (`Gemini CLI` / `Gemini API`)** — Sends the timestamped transcript and heat peaks to Gemini (using your existing Gemini Pro CLI subscription at **$0 extra cost**, or a Gemini API key with structured JSON schema output). Filters out retakes and spoken `"cut"` markers, snaps cuts to word boundaries, and writes a **Title, Hook, Caption, Score (1–10), and Rationale**.
+4. **Bring Your Own AI — Multi-Provider Viral Brain (`AiProviderClient`)** — Plug in **any** AI provider and model you want:
+   - **Google Gemini** (`gemini-3.8-flash`, `gemini-2.5-pro`, etc. — free tier at AI Studio)
+   - **OpenAI** (`gpt-4.1-mini`, `gpt-4o`, `o4-mini`)
+   - **Anthropic Claude** (`claude-sonnet-4`, `claude-3-5-haiku`)
+   - **OpenRouter** (200+ models including DeepSeek, Claude, GPT, Llama with one key)
+   - **Groq** (sub-second Llama 3.3 / Qwen on free tier)
+   - **Ollama** (100% local LLM at `localhost:11434`, \$0)
+   - **Custom OpenAI-Compatible** (DeepSeek, xAI Grok, LM Studio, vLLM) or **Offline Local Heat**
+   - Built-in **Live Model Discovery (`GET /models`)** fetches every model your API key unlocks, plus platform-tailored viral prompts (**TikTok**, **YouTube Shorts**, **Instagram Reels**), niche modes (**Gaming**, **Podcast**, **Educational**, **Comedy**), and custom creator instructions.
 5. **Smart Facecam & 9:16 Reframing (`OpenCvSharp4`)** — Samples frames and detects faces automatically:
    - **Streamer Split**: facecam cropped on top (`1080×768`), gameplay centered underneath (`1080×1152`).
    - **Talking Head**: face-centered `9:16` vertical crop.
    - **Fit**: native portrait or blurred-background vertical letterbox.
-6. **Viral Word-by-Word Captions & GPU Render (`FFmpeg` + `NVENC`)** — Generates ASS karaoke captions (1–3 words at a time, bold uppercase white, **bright yellow active word**) + optional top Hook Banner, encoded at `1080×1920` via NVIDIA NVENC with automatic `libx264` fallback.
-7. **Locked-Until-Watched Review Studio** — Nothing posts blindly. Every clip must be previewed in the built-in 9:16 player (or standalone `review.html` sheet) before unlocking **Approve & Export**.
+6. **4 Viral Caption Themes & GPU Render (`FFmpeg` + `NVENC`)** — Generates ASS karaoke captions (1–3 words at a time) in **Viral Yellow**, **Peak Blue**, **Hormozi Green**, or **Clean Minimal** + optional top Hook Banner, encoded at `1080×1920` via NVIDIA NVENC with automatic `libx264` fallback.
+7. **Locked-Until-Watched Review Studio** — Preview clips in the built-in 9:16 player (or standalone `review.html`), one-click **Copy Post Pack** (Title + Caption + Hashtags), and unlock **Approve & Export** after watching.
 
 ---
 

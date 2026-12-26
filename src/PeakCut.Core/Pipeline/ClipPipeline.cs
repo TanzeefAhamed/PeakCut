@@ -119,7 +119,7 @@ public sealed class ClipPipeline
             ct.ThrowIfCancellationRequested();
             var (c, clipVideo, trimmed, plan) = clipSources[i];
             var assPath = Path.Combine(jobDir, $"clip_{c.Index:00}.ass");
-            var ass = CaptionGenerator.GenerateAss(transcript, c, plan.Mode, options.HookBanner);
+            var ass = CaptionGenerator.GenerateAss(transcript, c, plan.Mode, options.HookBanner, options.CaptionTheme);
             await File.WriteAllTextAsync(assPath, ass, ct);
 
             var (videoOut, thumbOut) = await VideoRenderer.RenderClipAsync(
@@ -135,6 +135,7 @@ public sealed class ClipPipeline
                 Title = c.Title,
                 Hook = c.Hook,
                 Caption = c.Caption,
+                Hashtags = c.Hashtags,
                 Score = c.Score,
                 Why = c.Why,
                 Layout = plan.Mode,
@@ -157,7 +158,8 @@ public sealed class ClipPipeline
             StageSeconds = timings,
             TotalSeconds = Math.Round(totalSw.Elapsed.TotalSeconds, 2),
             Clips = rendered,
-            AiProvider = pick.ProviderUsed
+            AiProvider = pick.ProviderUsed,
+            Platform = options.Platform
         };
 
         manifest.ReviewSheetPath = ReviewSheetGenerator.Write(manifest, jobDir);
@@ -177,7 +179,7 @@ public sealed class ClipPipeline
         var dest = Path.Combine(approvedDir, safeName);
         File.Copy(clip.VideoPath, dest, overwrite: true);
         File.WriteAllText(Path.ChangeExtension(dest, ".txt"),
-            $"TITLE:\n{clip.Title}\n\nHOOK:\n{clip.Hook}\n\nCAPTION:\n{clip.Caption}\n\nSCORE: {clip.Score:0.0}/10\nWHY: {clip.Why}\n");
+            $"PLATFORM: {manifest.Platform}\nTITLE:\n{clip.Title}\n\nHOOK:\n{clip.Hook}\n\nCAPTION:\n{clip.Caption}\n\nHASHTAGS:\n{clip.Hashtags}\n\nSCORE: {clip.Score:0.0}/10\nWHY: {clip.Why}\n");
         SaveManifest(manifest, jobDir);
         return dest;
     }

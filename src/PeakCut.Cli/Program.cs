@@ -49,7 +49,7 @@ internal static class Program
         }
 
         var s = AppSettings.Load();
-        Console.WriteLine($"\n  AI Provider : {s.Provider} (model: {s.GeminiModel})");
+        Console.WriteLine($"\n  Active AI   : {s.ActiveSummary()}");
         Console.WriteLine($"  Whisper     : {s.WhisperModel} ({s.WhisperQuantization}), GPU={s.UseGpu}");
         Console.WriteLine($"  Jobs Folder : {s.ResolveOutputRoot()}");
         return 0;
@@ -64,6 +64,9 @@ internal static class Program
         int maxClips = settings.DefaultMaxClips;
         double minSec = 20, maxSec = 60, firstMinutes = 0;
         var layout = settings.DefaultLayout;
+        var platform = settings.DefaultPlatform;
+        var style = settings.DefaultStyle;
+        var captionTheme = settings.DefaultCaptionTheme;
         bool hookBanner = settings.HookBanner;
         string? outRoot = null;
 
@@ -87,11 +90,20 @@ internal static class Program
                 case "--layout" when i + 1 < args.Length:
                     layout = Enum.Parse<LayoutMode>(args[++i], ignoreCase: true);
                     break;
+                case "--platform" when i + 1 < args.Length:
+                    platform = Enum.Parse<TargetPlatform>(args[++i], ignoreCase: true);
+                    break;
+                case "--style" when i + 1 < args.Length:
+                    style = Enum.Parse<ContentStyle>(args[++i], ignoreCase: true);
+                    break;
+                case "--captions" when i + 1 < args.Length:
+                    captionTheme = Enum.Parse<CaptionTheme>(args[++i], ignoreCase: true);
+                    break;
                 case "--provider" when i + 1 < args.Length:
-                    settings.Provider = Enum.Parse<AiProvider>(args[++i], ignoreCase: true);
+                    settings.ActiveProvider = Enum.Parse<AiProvider>(args[++i], ignoreCase: true);
                     break;
                 case "--model" when i + 1 < args.Length:
-                    settings.GeminiModel = args[++i];
+                    settings.GetProviderConfig(settings.ActiveProvider).Model = args[++i];
                     break;
                 case "--whisper" when i + 1 < args.Length:
                     settings.WhisperModel = Enum.Parse<Whisper.net.Ggml.GgmlType>(args[++i], ignoreCase: true);
@@ -118,8 +130,9 @@ internal static class Program
         }
 
         WriteHeader();
-        Console.WriteLine($"  Source : {source}");
-        Console.WriteLine($"  Target : up to {maxClips} clips ({minSec:0}-{maxSec:0}s), layout={layout}, provider={settings.Provider}\n");
+        Console.WriteLine($"  Source   : {source}");
+        Console.WriteLine($"  Target   : {platform} · {style} · up to {maxClips} clips ({minSec:0}-{maxSec:0}s), layout={layout}, captions={captionTheme}");
+        Console.WriteLine($"  AI Brain : {settings.ActiveSummary()}\n");
 
         using var cts = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
@@ -152,18 +165,22 @@ internal static class Program
             MinClipSeconds = minSec,
             MaxClipSeconds = maxSec,
             Layout = layout,
+            Platform = platform,
+            Style = style,
+            CaptionTheme = captionTheme,
             AnalyseFirstMinutes = firstMinutes,
             HookBanner = hookBanner,
             OutputRoot = outRoot
         }, settings, progress, cts.Token);
 
         Console.WriteLine();
-        WriteColor($"Done in {manifest.TotalSeconds:0.0}s — {manifest.Clips.Count} clip(s) ready for review:", ConsoleColor.White);
+        WriteColor($"Done in {manifest.TotalSeconds:0.0}s — {manifest.Clips.Count} clip(s) ready for {manifest.Platform}:", ConsoleColor.White);
         foreach (var c in manifest.Clips)
         {
             WriteColor($"  #{c.Index:00} [{c.Score:0.0}/10] ", ConsoleColor.Yellow, newline: false);
             Console.WriteLine($"{c.Title} ({c.Duration:0}s, {c.Layout})");
             Console.WriteLine($"       Hook : {c.Hook}");
+            Console.WriteLine($"       Tags : {c.Hashtags}");
             Console.WriteLine($"       Why  : {c.Why}");
             Console.WriteLine($"       File : {c.VideoPath}");
         }
@@ -174,7 +191,7 @@ internal static class Program
     private static void WriteHeader()
     {
         WriteColor("  PEAKCUT", ConsoleColor.Blue, newline: false);
-        Console.WriteLine(" — AI Viral Shorts Clipper (.NET 10 / Whisper.net / Gemini)\n");
+        Console.WriteLine(" — AI Viral Shorts Studio (.NET 10 / Whisper.net / Multi-AI BYOK)\n");
     }
 
     private static void PrintUsage()
@@ -187,12 +204,15 @@ Usage:
 
 Options:
   -n, --clips <N>          Max clips to pick (default: 4)
-  --min <sec>              Minimum clip length in seconds (default: 20)
-  --max <sec>              Maximum clip length in seconds (default: 60)
+  --platform <p>           TikTok | YouTubeShorts | InstagramReels
+  --style <s>              GamingStream | PodcastTalkingHead | Educational | ComedyEntertainment
+  --captions <theme>       ViralYellow | PeakBlue | HormoziGreen | CleanMinimal
+  --layout <mode>          Auto | Streamer | TalkingHead | Fit
+  --provider <p>           Gemini | OpenAI | Anthropic | OpenRouter | Groq | Ollama | CustomOpenAi | Offline
+  --model <id>             Override model ID for the active provider
+  --min <sec> / --max <s>  Clip length bounds in seconds (default: 20-60)
   --minutes <M>            Only analyse first M minutes of a long stream (default: 0 = full)
-  --layout <mode>          Auto | Streamer | TalkingHead | Fit (default: Auto)
-  --provider <p>           GeminiCli | GeminiApi | Offline (default: GeminiCli)
-  --whisper <model>        Tiny | Base | Small | Medium | LargeV3Turbo (default: LargeV3Turbo)
+  --whisper <model>        Tiny | Base | Small | Medium | LargeV3Turbo
   --no-hook                Disable top hook banner
   --cpu                    Force CPU for Whisper & FFmpeg
   -o, --out <dir>          Custom output folder

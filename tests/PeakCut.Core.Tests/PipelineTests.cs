@@ -47,12 +47,37 @@ public sealed class PipelineTests
         var chunks = CaptionGenerator.ChunkWords(words);
         Assert.True(chunks.All(c => c.Words.Count is >= 1 and <= 3));
 
-        var ass = CaptionGenerator.GenerateAss(t, clip, LayoutMode.Streamer, includeHookBanner: true);
+        var ass = CaptionGenerator.GenerateAss(t, clip, LayoutMode.Streamer, includeHookBanner: true, CaptionTheme.ViralYellow);
         Assert.Contains("PlayResX: 1080", ass);
         Assert.Contains("PlayResY: 1920", ass);
         Assert.Contains(@"{\c&H0000E5FF&", ass); // bright yellow active word
         Assert.Contains("LOCKED", ass);
         Assert.Contains("Locked up nine months", ass); // hook banner
+
+        var blueAss = CaptionGenerator.GenerateAss(t, clip, LayoutMode.TalkingHead, false, CaptionTheme.PeakBlue);
+        Assert.Contains(@"{\c&H00FF6B2F&", blueAss); // electric blue active word
+    }
+
+    [Fact]
+    public void Settings_CatalogCoversAllProvidersAndPlatformPrompts()
+    {
+        foreach (var p in Enum.GetValues<AiProvider>())
+            Assert.True(AppSettings.Catalog.ContainsKey(p));
+
+        var words = new List<Word> { new("Insane", 1.0, 1.4), new("clutch!", 1.4, 1.9) };
+        var t = Transcriber.Build(words, 25.0);
+        var hm = new HeatMap { Points = [], Peaks = [new HeatPeak(1, 1.5)] };
+        var (sys, user) = ClipPicker.BuildPrompts(t, hm, new JobOptions
+        {
+            Source = "vod.mp4",
+            Platform = TargetPlatform.YouTubeShorts,
+            Style = ContentStyle.GamingStream
+        }, "Write MrBeast style hooks");
+
+        Assert.Contains("YouTube Shorts", sys);
+        Assert.Contains("MrBeast style hooks", sys);
+        Assert.Contains("hashtags", sys);
+        Assert.Contains("Insane clutch!", user);
     }
 
     [Fact]
