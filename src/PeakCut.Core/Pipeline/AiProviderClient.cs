@@ -8,8 +8,8 @@ namespace PeakCut.Core.Pipeline;
 
 /// <summary>
 /// Unified BYOK (Bring Your Own Key) client supporting Google Gemini, OpenAI, Anthropic Claude,
-/// OpenRouter, Groq, Ollama, and any Custom OpenAI-compatible endpoint.
-/// Includes live model discovery (GET /models) and connectivity tests.
+/// OpenRouter, Groq, Ollama, and Custom OpenAI-compatible endpoints.
+/// Fetches live models with modality capabilities (text, images, video, audio) and picks the best fallback.
 /// </summary>
 public static class AiProviderClient
 {
@@ -42,29 +42,29 @@ public static class AiProviderClient
         CancellationToken ct = default)
     {
         if (provider == AiProvider.Offline)
-            return (true, "Offline Heat Picker is always ready ($0, local).");
+            return (true, "Offline mode is ready — no API key needed.");
 
         var meta = AppSettings.Catalog[provider];
         if (meta.RequiresApiKey && string.IsNullOrWhiteSpace(apiKey))
-            return (false, $"Paste your {meta.DisplayName} API key first.");
+            return (false, $"Paste your {meta.DisplayName} API key first, or switch to Offline mode.");
 
         try
         {
             var raw = await CompleteJsonAsync(
                 provider, apiKey, model, string.IsNullOrWhiteSpace(baseUrl) ? meta.DefaultBaseUrl : baseUrl,
-                "Reply with a tiny JSON object.", """{"status":"ok"} — reply with {"status":"ok"} only.""", ct);
+                "Reply with a tiny JSON object.", """Reply with {"status":"ok"} only.""", ct);
             return !string.IsNullOrWhiteSpace(raw)
-                ? (true, $"Connected to {meta.DisplayName} ({model})!")
-                : (false, "Empty response received.");
+                ? (true, $"Connected to {meta.DisplayName} ({model}).")
+                : (false, "The provider returned an empty reply. Try selecting another model in Advanced.");
         }
         catch (Exception ex)
         {
-            return (false, Shorten(ex.Message, 140));
+            return (false, FriendlyError(provider, ex.Message));
         }
     }
 
-    /// <summary>Queries the provider's live /models endpoint using the user's API key so they can pick any model they have access to.</summary>
-    public static async Task<List<string>> FetchModelsAsync(
+    /// <summary>Queries the provider's live /models API and returns discovered models with modality capabilities.</summary>
+    public static async Task<List<ModelInfo>> FetchModelsAsync(
         AiProvider provider,
         string apiKey,
         string baseUrl,
@@ -74,15 +74,19 @@ public static class AiProviderClient
         var urlBase = (string.IsNullOrWhiteSpace(baseUrl) ? meta.DefaultBaseUrl : baseUrl).TrimEnd('/');
 
         if (provider == AiProvider.Offline)
-            return [.. meta.PresetModels];
+            return [new ModelInfo("local-heat", SupportsText: true)];
 
         if (provider == AiProvider.Gemini)
         {
-            if (string.IsNullOrWhiteSpace(apiKey)) return [.. meta.PresetModels];
+            if (string.IsNullOrWhiteSpace(apiKey))
+                throw new ToolException("Paste your Google Gemini API key first so PeakCut can fetch the models your key unlocks.");
+
             using var resp = await Http.GetAsync($"{urlBase}/models?key={Uri.EscapeDataString(apiKey.Trim())}", ct);
-            resp.EnsureSuccessStatusCode();
+            if (!resp.IsSuccessStatusCode)
+                throw new ToolException(FriendlyError(provider, $"HTTP {(int)resp.StatusCode}"));
+
             using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct));
-            var list = new List<string>();
+            var list = new List<ModelInfo>();
             if (doc.RootElement.TryGetProperty("models", out var arr))
             {
                 foreach (var m in arr.EnumerateArray())
@@ -92,49 +96,122 @@ public static class AiProviderClient
                     var supportsGen = m.TryGetProperty("supportedGenerationMethods", out var methods)
                                       && methods.EnumerateArray().Any(x => x.GetString() == "generateContent");
                     if (supportsGen && name.Contains("gemini", StringComparison.OrdinalIgnoreCase))
-                        list.Add(name);
+                        list.Add(InferCapabilities(AiProvider.Gemini, name));
                 }
             }
-            return list.Count > 0 ? list.Distinct().OrderByDescending(x => x).ToList() : [.. meta.PresetModels];
+            return list.DistinctBy(x => x.Id).OrderByDescending(x => x.Id).ToList();
         }
 
         if (provider == AiProvider.Anthropic)
         {
-            if (string.IsNullOrWhiteSpace(apiKey)) return [.. meta.PresetModels];
+            if (string.IsNullOrWhiteSpace(apiKey))
+                throw new ToolException("Paste your Anthropic API key first so PeakCut can fetch live Claude models.");
+
             using var req = new HttpRequestMessage(HttpMethod.Get, $"{urlBase}/models");
             req.Headers.Add("x-api-key", apiKey.Trim());
             req.Headers.Add("anthropic-version", "2023-06-01");
             using var resp = await Http.SendAsync(req, ct);
-            resp.EnsureSuccessStatusCode();
+            if (!resp.IsSuccessStatusCode)
+                throw new ToolException(FriendlyError(provider, $"HTTP {(int)resp.StatusCode}"));
+
             using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct));
-            var list = new List<string>();
+            var list = new List<ModelInfo>();
             if (doc.RootElement.TryGetProperty("data", out var data))
                 foreach (var m in data.EnumerateArray())
-                    if (m.TryGetProperty("id", out var id) && id.GetString() is { } s) list.Add(s);
-            return list.Count > 0 ? list.Distinct().ToList() : [.. meta.PresetModels];
+                    if (m.TryGetProperty("id", out var id) && id.GetString() is { } s)
+                        list.Add(InferCapabilities(AiProvider.Anthropic, s));
+            return list.DistinctBy(x => x.Id).ToList();
         }
 
-        // OpenAI, OpenRouter, Groq, Ollama, CustomOpenAi -> standard GET /models
+        // OpenAI, OpenRouter, Groq, Ollama, CustomOpenAi -> GET /models
         using var req2 = new HttpRequestMessage(HttpMethod.Get, $"{urlBase}/models");
         if (!string.IsNullOrWhiteSpace(apiKey))
             req2.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey.Trim());
         using var resp2 = await Http.SendAsync(req2, ct);
-        resp2.EnsureSuccessStatusCode();
+        if (!resp2.IsSuccessStatusCode)
+            throw new ToolException(FriendlyError(provider, $"HTTP {(int)resp2.StatusCode}"));
+
         using var doc2 = JsonDocument.Parse(await resp2.Content.ReadAsStringAsync(ct));
-        var models = new List<string>();
+        var models = new List<ModelInfo>();
         if (doc2.RootElement.TryGetProperty("data", out var d2))
         {
             foreach (var m in d2.EnumerateArray())
             {
                 if (!m.TryGetProperty("id", out var id) || id.GetString() is not { } s) continue;
-                // Keep chat/text models clean for OpenAI
                 if (provider == AiProvider.OpenAI &&
-                    !(s.StartsWith("gpt-") || s.StartsWith("o1") || s.StartsWith("o3") || s.StartsWith("o4") || s.StartsWith("chatgpt-")))
+                    !(s.StartsWith("gpt-", StringComparison.OrdinalIgnoreCase) || s.StartsWith("o1") || s.StartsWith("o3") || s.StartsWith("o4") || s.StartsWith("chatgpt-")))
                     continue;
-                models.Add(s);
+
+                // OpenRouter exposes architecture.input_modalities directly
+                if (provider == AiProvider.OpenRouter && m.TryGetProperty("architecture", out var arch) &&
+                    arch.TryGetProperty("input_modalities", out var mods) && mods.ValueKind == JsonValueKind.Array)
+                {
+                    var set = mods.EnumerateArray().Select(x => x.GetString() ?? "").ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    models.Add(new ModelInfo(s,
+                        SupportsText: set.Contains("text") || set.Count == 0,
+                        SupportsImages: set.Contains("image"),
+                        SupportsVideo: set.Contains("video"),
+                        SupportsAudio: set.Contains("audio")));
+                }
+                else
+                {
+                    models.Add(InferCapabilities(provider, s));
+                }
             }
         }
-        return models.Count > 0 ? models.Distinct().OrderBy(x => x).Take(120).ToList() : [.. meta.PresetModels];
+        return models.DistinctBy(x => x.Id).OrderBy(x => x.Id).Take(150).ToList();
+    }
+
+    public static ModelInfo InferCapabilities(AiProvider provider, string modelId)
+    {
+        var id = modelId.ToLowerInvariant();
+        return provider switch
+        {
+            AiProvider.Gemini => new ModelInfo(modelId, SupportsText: true, SupportsImages: true, SupportsVideo: true, SupportsAudio: true),
+            AiProvider.Anthropic => new ModelInfo(modelId, SupportsText: true, SupportsImages: true, SupportsVideo: false, SupportsAudio: false),
+            AiProvider.OpenAI => new ModelInfo(modelId,
+                SupportsText: true,
+                SupportsImages: id.Contains("gpt-4") || id.Contains("gpt-5") || id.Contains("o3") || id.Contains("o4"),
+                SupportsVideo: false,
+                SupportsAudio: id.Contains("audio")),
+            AiProvider.Groq => new ModelInfo(modelId, SupportsText: true, SupportsImages: id.Contains("vision") || id.Contains("scout") || id.Contains("maverick")),
+            _ => new ModelInfo(modelId, SupportsText: true, SupportsImages: id.Contains("vision") || id.Contains("vl") || id.Contains("gemini") || id.Contains("claude") || id.Contains("gpt-4") || id.Contains("gpt-5"))
+        };
+    }
+
+    /// <summary>Automatically picks the best available model from a live list (prefers fast multimodal flash/mini/sonnet models).</summary>
+    public static string PickBestFallback(AiProvider provider, IReadOnlyList<ModelInfo> models)
+    {
+        if (models.Count == 0) return AppSettings.Catalog[provider].FallbackModel;
+        var preferred = provider switch
+        {
+            AiProvider.Gemini => new[] { "gemini-3", "gemini-2.5-flash", "flash", "pro" },
+            AiProvider.OpenAI => new[] { "gpt-4.1-mini", "gpt-5-mini", "gpt-4.1", "o4-mini" },
+            AiProvider.Anthropic => new[] { "sonnet", "haiku", "opus" },
+            AiProvider.Groq => new[] { "llama-3.3-70b", "qwen", "llama" },
+            AiProvider.OpenRouter => new[] { "gemini-2.5-flash", "claude", "gpt-4.1-mini" },
+            _ => Array.Empty<string>()
+        };
+        foreach (var token in preferred)
+        {
+            var hit = models.FirstOrDefault(m => m.Id.Contains(token, StringComparison.OrdinalIgnoreCase));
+            if (hit != null) return hit.Id;
+        }
+        return models[0].Id;
+    }
+
+    private static string FriendlyError(AiProvider p, string raw)
+    {
+        var name = AppSettings.Catalog[p].DisplayName;
+        if (raw.Contains("401") || raw.Contains("403") || raw.Contains("API_KEY_INVALID", StringComparison.OrdinalIgnoreCase))
+            return $"{name} rejected the API key. Double-check the key in Settings or generate a fresh one.";
+        if (raw.Contains("404") || raw.Contains("not found", StringComparison.OrdinalIgnoreCase))
+            return $"That model was not found on {name}. Open Advanced and click 'Fetch Live Models' to pick an active model.";
+        if (raw.Contains("429") || raw.Contains("quota", StringComparison.OrdinalIgnoreCase))
+            return $"{name} rate limit reached. Wait a moment and retry, or switch to another provider/Offline mode.";
+        if (raw.Contains("No such host", StringComparison.OrdinalIgnoreCase) || raw.Contains("refused", StringComparison.OrdinalIgnoreCase))
+            return $"Could not reach {name}. Check your internet connection (or make sure Ollama is running if using local AI).";
+        return $"{name} error: {Shorten(raw, 130)}";
     }
 
     private static async Task<string> CallGeminiAsync(
@@ -206,10 +283,9 @@ public static class AiProviderClient
         if (provider == AiProvider.OpenRouter)
         {
             req.Headers.Add("HTTP-Referer", "https://github.com/TanzeefAhamed/PeakCut");
-            req.Headers.Add("X-Title", "PeakCut Studio");
+            req.Headers.Add("X-Title", "PeakCut");
         }
 
-        // Reasoning models (o1/o3/o4) dislike temperature; omit temperature for those
         bool isReasoning = model.StartsWith("o1", StringComparison.OrdinalIgnoreCase)
                            || model.StartsWith("o3", StringComparison.OrdinalIgnoreCase)
                            || model.StartsWith("o4", StringComparison.OrdinalIgnoreCase);

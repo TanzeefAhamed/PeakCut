@@ -11,13 +11,19 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
     <ApplicationIcon>..\..\assets\branding\peakcut.ico</ApplicationIcon>
-    <AssemblyTitle>PeakCut — AI Viral Shorts Studio</AssemblyTitle>
+    <AssemblyTitle>PeakCut</AssemblyTitle>
     <Product>PeakCut</Product>
     <Version>1.0.0</Version>
   </PropertyGroup>
 
   <ItemGroup>
     <Resource Include="..\..\assets\branding\peakcut_icon.png" Link="Assets\peakcut_icon.png" />
+    <Resource Include="..\..\assets\fonts\*.ttf" Link="Assets\Fonts\%(Filename)%(Extension)" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.2" />
+    <PackageReference Include="WPF-UI" Version="4.3.0" />
   </ItemGroup>
 
 </Project>

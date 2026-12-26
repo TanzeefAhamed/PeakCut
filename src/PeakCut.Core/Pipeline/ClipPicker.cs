@@ -74,8 +74,10 @@ public static class ClipPicker
                 "TARGET PLATFORM: YouTube Shorts (25-58s ideal). Prioritize complete mini-story arcs with a curiosity gap in the first 2 seconds, strong retention through the middle, a satisfying payoff/loop ending, and a searchable SEO-friendly title.",
             TargetPlatform.InstagramReels =>
                 "TARGET PLATFORM: Instagram Reels (20-45s ideal). Prioritize shareable/send-to-a-friend moments, relatable or jaw-dropping reactions, punchy 4-7 word on-screen hook, and a conversational caption that invites comments.",
+            TargetPlatform.TikTok =>
+                "TARGET PLATFORM: TikTok (18-45s ideal). Prioritize instant 0.5-second pattern-interrupt hooks, high-energy reactions or hot takes, zero dead air, abrupt high-impact endings, and scroll-stopping curiosity hooks.",
             _ =>
-                "TARGET PLATFORM: TikTok (18-45s ideal). Prioritize instant 0.5-second pattern-interrupt hooks, high-energy reactions or hot takes, zero dead air, abrupt high-impact endings, and scroll-stopping curiosity hooks."
+                "TARGET PLATFORM: Auto (TikTok / YouTube Shorts / Instagram Reels). Pick universally engaging 20-55s vertical moments with a strong 1-3s hook, clear standalone context, and a satisfying payoff."
         };
 
         var styleGuide = job.Style switch
@@ -86,8 +88,10 @@ public static class ClipPicker
                 "CONTENT STYLE: Educational / Value. Look for actionable tips, clear 'how-to' steps, myth-busting, or 'most people don't know this' moments.",
             ContentStyle.ComedyEntertainment =>
                 "CONTENT STYLE: Comedy / Entertainment. Look for setup-and-punchline timing, comedic escalations, awkward moments, or chaotic reactions.",
+            ContentStyle.GamingStream =>
+                "CONTENT STYLE: Gaming / Live Stream. Look for loud hype peaks, insane clutches, funny fails, plot twists, chat interactions, or genuine shock reactions.",
             _ =>
-                "CONTENT STYLE: Gaming / Live Stream. Look for loud hype peaks, insane clutches, funny fails, plot twists, chat interactions, or genuine shock reactions."
+                "CONTENT STYLE: Auto-detect from transcript. Match the natural energy of the video (hype reactions, strong story, funny twist, or useful insight)."
         };
 
         var sys = new StringBuilder();
@@ -156,6 +160,7 @@ public static class ClipPicker
                 Caption = string.IsNullOrWhiteSpace(c.Caption) ? c.Title.Trim() : c.Caption.Trim(),
                 Hashtags = string.IsNullOrWhiteSpace(c.Hashtags) ? defaultTags : c.Hashtags.Trim(),
                 Score = Math.Round(Math.Clamp(c.Score, 1.0, 10.0), 1),
+                ScoreScale = 10,
                 Why = string.IsNullOrWhiteSpace(c.Why) ? "High-energy viral moment." : c.Why.Trim()
             });
         }
@@ -192,6 +197,7 @@ public static class ClipPicker
                     Caption = snippet,
                     Hashtags = tags,
                     Score = peak != null ? Math.Round(Math.Clamp(5.5 + peak.Heat * 2.0, 5.0, 9.2), 1) : 7.0,
+                    ScoreScale = 10,
                     Why = peak != null
                         ? $"Peak audio energy ({peak.Heat:0.00}x average) with continuous speech."
                         : "Clean continuous speech stretch detected locally."
@@ -228,6 +234,7 @@ public static class ClipPicker
                 Caption = snippet,
                 Hashtags = tags,
                 Score = score,
+                ScoreScale = 10,
                 Why = $"Energy spike ({p.Heat:0.00}x average loudness + talking speed) around {p.Second / 60}:{p.Second % 60:00}."
             });
         }
@@ -240,16 +247,18 @@ public static class ClipPicker
     {
         var plat = p switch
         {
-            TargetPlatform.YouTubeShorts => "#shorts #youtubeshorts #viral",
-            TargetPlatform.InstagramReels => "#reels #instagramreels #viral",
-            _ => "#fyp #tiktok #viral"
+            TargetPlatform.YouTubeShorts => "#shorts #youtubeshorts",
+            TargetPlatform.InstagramReels => "#reels #instagramreels",
+            TargetPlatform.TikTok => "#fyp #tiktok",
+            _ => "#shorts #reels #clips"
         };
         var niche = s switch
         {
+            ContentStyle.GamingStream => "#gaming #streamer",
             ContentStyle.PodcastTalkingHead => "#podcast #clips",
             ContentStyle.Educational => "#tips #learn",
             ContentStyle.ComedyEntertainment => "#funny #comedy",
-            _ => "#gaming #streamer #clips"
+            _ => "#highlights"
         };
         return $"{plat} {niche}";
     }

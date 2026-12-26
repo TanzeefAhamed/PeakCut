@@ -36,8 +36,8 @@ public static class VideoRenderer
         CancellationToken ct)
     {
         var inv = CultureInfo.InvariantCulture;
-        var outMp4 = Path.Combine(outDir, $"clip_{clip.Index:00}.mp4");
-        var outThumb = Path.Combine(outDir, $"thumb_{clip.Index:00}.jpg");
+        var outMp4 = Path.Combine(outDir, "clip.mp4");
+        var outThumb = Path.Combine(outDir, "thumb.jpg");
 
         var filter = BuildFilterGraph(layout, assPath);
         bool tryNvenc = useGpu && await HasNvencAsync(ct);

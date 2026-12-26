@@ -66,13 +66,13 @@ public static class ReviewSheetGenerator
 
         foreach (var c in manifest.Clips)
         {
-            var relVideo = Path.GetFileName(c.VideoPath);
-            var relThumb = Path.GetFileName(c.ThumbnailPath);
+            var relVideo = string.IsNullOrWhiteSpace(c.VideoPath) ? "" : Path.GetRelativePath(jobDir, c.VideoPath).Replace('\\', '/');
+            var relThumb = string.IsNullOrWhiteSpace(c.ThumbnailPath) ? "" : Path.GetRelativePath(jobDir, c.ThumbnailPath).Replace('\\', '/');
             sb.AppendLine($"    <div class=\"card\" data-clip=\"{c.Index}\">");
             sb.AppendLine("      <div class=\"media\">");
             sb.AppendLine($"        <video controls preload=\"metadata\" poster=\"{WebUtility.HtmlEncode(relThumb)}\" src=\"{WebUtility.HtmlEncode(relVideo)}\"></video>");
             sb.AppendLine($"        <div class=\"badge\">#{c.Index:00} · {c.Duration.ToString("0", inv)}s · {c.Layout}</div>");
-            sb.AppendLine($"        <div class=\"score\">{c.Score.ToString("0.0", inv)}</div>");
+            sb.AppendLine($"        <div class=\"score\">{WebUtility.HtmlEncode(c.FormattedScore)}</div>");
             sb.AppendLine("      </div>");
             sb.AppendLine("      <div class=\"body\">");
             sb.AppendLine($"        <div class=\"title\">{WebUtility.HtmlEncode(c.Title)}</div>");

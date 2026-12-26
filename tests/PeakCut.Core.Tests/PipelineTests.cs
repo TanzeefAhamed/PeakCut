@@ -1,5 +1,8 @@
 using PeakCut.Core;
+using PeakCut.Core.Library;
 using PeakCut.Core.Pipeline;
+using PeakCut.Core.Security;
+using PeakCut.Core.Tools;
 using Xunit;
 
 namespace PeakCut.Core.Tests;
@@ -55,7 +58,7 @@ public sealed class PipelineTests
         Assert.Contains("Locked up nine months", ass); // hook banner
 
         var blueAss = CaptionGenerator.GenerateAss(t, clip, LayoutMode.TalkingHead, false, CaptionTheme.PeakBlue);
-        Assert.Contains(@"{\c&H00FF6B2F&", blueAss); // electric blue active word
+        Assert.Contains(@"{\c&H00FE6432&", blueAss); // sampled logo Peak Blue (#3264FE) active word
     }
 
     [Fact]
@@ -136,5 +139,82 @@ public sealed class PipelineTests
         Assert.True(Fetcher.LooksLikeUrl("https://www.youtube.com/watch?v=abc"));
         Assert.False(Fetcher.LooksLikeUrl(@"C:\Videos\stream.mp4"));
         Assert.Equal(0.423, Fetcher.ParseYtDlpPercent("[download]  42.3% of 15.2MiB at 3.1MiB/s"), 3);
+    }
+
+    [Fact]
+    public void SecretProtector_EncryptsWithDpapiAndRoundTrips()
+    {
+        const string secret = "sk-test-fake-key-12345";
+        var enc = SecretProtector.Protect(secret);
+        Assert.NotEqual(secret, enc);
+        Assert.True(SecretProtector.IsProtected(enc));
+        Assert.Equal(secret, SecretProtector.Unprotect(enc));
+        // Legacy plaintext still decrypts cleanly for transparent migration
+        Assert.Equal(secret, SecretProtector.Unprotect(secret));
+    }
+
+    [Fact]
+    public void AtomicFile_AndLibraryStore_WriteAtomicallyAndMigrateLegacyNonDestructively()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"peakcut_test_{Guid.NewGuid():N}");
+        var legacyDir = Path.Combine(tempRoot, "legacy_jobs");
+        var oldJob = Path.Combine(legacyDir, "20261226_120000");
+        var libDir = Path.Combine(tempRoot, "Library");
+        Directory.CreateDirectory(oldJob);
+
+        try
+        {
+            var fakeClip = Path.Combine(oldJob, "clip_01.mp4");
+            File.WriteAllText(fakeClip, "fake-mp4-data");
+            var legacyManifest = new JobManifest
+            {
+                Id = "20261226_120000",
+                Title = "Old GTA Stream",
+                Source = "stream.mp4",
+                AiProvider = "Local Heat Picker",
+                Clips = [new ClipResult { Index = 1, Start = 0, End = 25, Title = "Funny Moment", Score = 7.8, ScoreScale = 10, VideoPath = fakeClip }]
+            };
+            AtomicFile.WriteJson(Path.Combine(oldJob, "manifest.json"), legacyManifest, LibraryStore.JsonOpts);
+
+            int first = LibraryStore.MigrateLegacyJobs(libDir, legacyDir);
+            Assert.Equal(1, first);
+            // Originals MUST remain intact!
+            Assert.True(File.Exists(fakeClip));
+            Assert.True(File.Exists(Path.Combine(oldJob, "manifest.json")));
+
+            // Re-running migration MUST be idempotent (0 duplicates)
+            int second = LibraryStore.MigrateLegacyJobs(libDir, legacyDir);
+            Assert.Equal(0, second);
+
+            var projects = LibraryStore.LoadProjects(libDir);
+            Assert.Single(projects);
+            Assert.Equal("Old GTA Stream", projects[0].Title);
+            Assert.True(File.Exists(Path.Combine(projects[0].ProjectDir, "source.json")));
+            Assert.True(File.Exists(Path.Combine(projects[0].ProjectDir, "clips", "1", "clip.mp4")));
+            Assert.True(File.Exists(Path.Combine(projects[0].ProjectDir, "clips", "1", "edit_plan.json")));
+            Assert.True(File.Exists(Path.Combine(projects[0].ProjectDir, "clips", "1", "chat.json")));
+            Assert.Equal("7.8 / 10", projects[0].Clips[0].FormattedScore);
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void AiProviderClient_InfersCapabilitiesAndPicksBestFallback()
+    {
+        var gemini = AiProviderClient.InferCapabilities(AiProvider.Gemini, "gemini-2.5-flash");
+        Assert.True(gemini.SupportsText && gemini.SupportsImages && gemini.SupportsVideo && gemini.SupportsAudio);
+
+        var claude = AiProviderClient.InferCapabilities(AiProvider.Anthropic, "claude-sonnet-4-20250514");
+        Assert.True(claude.SupportsText && claude.SupportsImages);
+        Assert.False(claude.SupportsVideo);
+
+        var best = AiProviderClient.PickBestFallback(AiProvider.OpenAI, [
+            new ModelInfo("gpt-4o"),
+            new ModelInfo("gpt-4.1-mini")
+        ]);
+        Assert.Equal("gpt-4.1-mini", best);
     }
 }

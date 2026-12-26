@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using PeakCut.Core.Security;
 using PeakCut.Core.Tools;
 using Whisper.net.Ggml;
 
@@ -7,18 +8,19 @@ namespace PeakCut.Core;
 
 public sealed class ProviderConfig
 {
+    /// <summary>Stored encrypted with Windows DPAPI (dpapi:...) on disk.</summary>
     public string ApiKey { get; set; } = "";
     public string Model { get; set; } = "";
     public string BaseUrl { get; set; } = "";
-    public List<string> CachedModels { get; set; } = [];
+    public List<ModelInfo> LiveModels { get; set; } = [];
+    public DateTime? ModelsFetchedUtc { get; set; }
 }
 
 public sealed record ProviderMeta(
     AiProvider Provider,
     string DisplayName,
     string DefaultBaseUrl,
-    string DefaultModel,
-    string[] PresetModels,
+    string FallbackModel,
     bool RequiresApiKey,
     string KeyUrl,
     string EnvVar,
@@ -26,6 +28,9 @@ public sealed record ProviderMeta(
 
 public sealed class AppSettings
 {
+    public bool FirstRunCompleted { get; set; }
+    public string LibraryFolder { get; set; } = "";
+
     public AiProvider ActiveProvider { get; set; } = AiProvider.Gemini;
     public Dictionary<AiProvider, ProviderConfig> Providers { get; set; } = new();
     public string CustomViralInstructions { get; set; } = "";
@@ -35,54 +40,58 @@ public sealed class AppSettings
     public bool UseGpu { get; set; } = true;
     public string Language { get; set; } = "auto";
     public LayoutMode DefaultLayout { get; set; } = LayoutMode.Auto;
-    public TargetPlatform DefaultPlatform { get; set; } = TargetPlatform.TikTok;
-    public ContentStyle DefaultStyle { get; set; } = ContentStyle.GamingStream;
-    public CaptionTheme DefaultCaptionTheme { get; set; } = CaptionTheme.ViralYellow;
-    public int DefaultMaxClips { get; set; } = 4;
+    public TargetPlatform DefaultPlatform { get; set; } = TargetPlatform.Auto;
+    public ContentStyle DefaultStyle { get; set; } = ContentStyle.Auto;
+    public CaptionTheme DefaultCaptionTheme { get; set; } = CaptionTheme.Auto;
+    public int DefaultMaxClips { get; set; } = 2;
     public bool HookBanner { get; set; } = true;
     public string OutputRoot { get; set; } = "";
 
+    /// <summary>
+    /// Minimal provider endpoints & non-retired fallback IDs only. Live model lists and capabilities
+    /// are fetched dynamically from each provider's /models API via AiProviderClient.FetchModelsAsync.
+    /// </summary>
     public static readonly IReadOnlyDictionary<AiProvider, ProviderMeta> Catalog = new Dictionary<AiProvider, ProviderMeta>
     {
         [AiProvider.Gemini] = new(
             AiProvider.Gemini, "Google Gemini", "https://generativelanguage.googleapis.com/v1beta",
-            "gemini-3.8-flash", ["gemini-3.8-flash", "gemini-2.5-flash", "gemini-2.5-pro", "gemini-3-pro-preview"],
-            true, "https://aistudio.google.com/apikey", "GEMINI_API_KEY", "Free tier · Fast & strong JSON"),
+            "gemini-2.5-flash", true, "https://aistudio.google.com/apikey", "GEMINI_API_KEY",
+            "Free tier at Google AI Studio · Fast text & video"),
 
         [AiProvider.OpenAI] = new(
             AiProvider.OpenAI, "OpenAI", "https://api.openai.com/v1",
-            "gpt-4.1-mini", ["gpt-4.1-mini", "gpt-4.1", "gpt-4o-mini", "gpt-4o", "o4-mini"],
-            true, "https://platform.openai.com/api-keys", "OPENAI_API_KEY", "GPT-4.1 / GPT-4o / o4-mini"),
+            "gpt-4.1-mini", true, "https://platform.openai.com/api-keys", "OPENAI_API_KEY",
+            "Fetch your account's live GPT / reasoning models"),
 
         [AiProvider.Anthropic] = new(
             AiProvider.Anthropic, "Anthropic Claude", "https://api.anthropic.com/v1",
-            "claude-sonnet-4-20250514", ["claude-sonnet-4-20250514", "claude-3-7-sonnet-latest", "claude-3-5-haiku-latest"],
-            true, "https://console.anthropic.com/settings/keys", "ANTHROPIC_API_KEY", "Top-tier viral hook writing"),
+            "claude-sonnet-4-20250514", true, "https://console.anthropic.com/settings/keys", "ANTHROPIC_API_KEY",
+            "Fetch your account's live Claude models"),
 
         [AiProvider.OpenRouter] = new(
-            AiProvider.OpenRouter, "OpenRouter (200+ Models)", "https://openrouter.ai/api/v1",
-            "google/gemini-2.5-flash", ["google/gemini-2.5-flash", "anthropic/claude-sonnet-4", "openai/gpt-4.1-mini", "deepseek/deepseek-chat-v3-0324", "meta-llama/llama-3.3-70b-instruct:free"],
-            true, "https://openrouter.ai/keys", "OPENROUTER_API_KEY", "One key for Claude, GPT, Gemini, DeepSeek"),
+            AiProvider.OpenRouter, "OpenRouter", "https://openrouter.ai/api/v1",
+            "google/gemini-2.5-flash", true, "https://openrouter.ai/keys", "OPENROUTER_API_KEY",
+            "One key for 200+ live models across providers"),
 
         [AiProvider.Groq] = new(
-            AiProvider.Groq, "Groq (Ultra-Fast)", "https://api.groq.com/openai/v1",
-            "llama-3.3-70b-versatile", ["llama-3.3-70b-versatile", "qwen-qwq-32b", "deepseek-r1-distill-llama-70b", "llama-3.1-8b-instant"],
-            true, "https://console.groq.com/keys", "GROQ_API_KEY", "Free tier · Sub-second inference"),
+            AiProvider.Groq, "Groq", "https://api.groq.com/openai/v1",
+            "llama-3.3-70b-versatile", true, "https://console.groq.com/keys", "GROQ_API_KEY",
+            "Free tier · Very fast cloud inference"),
 
         [AiProvider.Ollama] = new(
-            AiProvider.Ollama, "Ollama (100% Local)", "http://localhost:11434/v1",
-            "llama3.2", ["llama3.2", "qwen2.5:14b", "gemma3:12b", "mistral"],
-            false, "https://ollama.com/download", "", "$0 local LLM · Runs on your GPU"),
+            AiProvider.Ollama, "Ollama (Local)", "http://localhost:11434/v1",
+            "llama3.2", false, "https://ollama.com/download", "",
+            "$0 local models on your own PC"),
 
         [AiProvider.CustomOpenAi] = new(
             AiProvider.CustomOpenAi, "Custom OpenAI-Compatible", "https://api.deepseek.com/v1",
-            "deepseek-chat", ["deepseek-chat", "grok-3-mini", "local-model"],
-            false, "", "", "DeepSeek, xAI Grok, LM Studio, vLLM"),
+            "deepseek-chat", false, "", "",
+            "DeepSeek, xAI Grok, LM Studio, or any /v1 server"),
 
         [AiProvider.Offline] = new(
-            AiProvider.Offline, "Offline Heat Picker", "",
-            "local-heat", ["local-heat"],
-            false, "", "", "No AI needed · Loudness + talking speed")
+            AiProvider.Offline, "Offline (No AI Key)", "",
+            "local-heat", false, "", "",
+            "No key needed · Picks clips from loudness & speech speed")
     };
 
     private static readonly JsonSerializerOptions JsonOpts = new()
@@ -91,39 +100,67 @@ public sealed class AppSettings
         Converters = { new JsonStringEnumConverter() }
     };
 
+    public static string DefaultLibraryFolder =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "PeakCut Library");
+
+    public string ResolveLibraryFolder()
+    {
+        var path = !string.IsNullOrWhiteSpace(LibraryFolder)
+            ? LibraryFolder
+            : (!string.IsNullOrWhiteSpace(OutputRoot) ? OutputRoot : DefaultLibraryFolder);
+        return AppPaths.Ensure(path);
+    }
+
+    public string ResolveOutputRoot() => ResolveLibraryFolder();
+
     public ProviderConfig GetProviderConfig(AiProvider p)
     {
         if (!Providers.TryGetValue(p, out var cfg))
         {
             var meta = Catalog[p];
-            cfg = new ProviderConfig { Model = meta.DefaultModel, BaseUrl = meta.DefaultBaseUrl };
+            cfg = new ProviderConfig { Model = meta.FallbackModel, BaseUrl = meta.DefaultBaseUrl };
             Providers[p] = cfg;
         }
         else
         {
             var meta = Catalog[p];
-            if (string.IsNullOrWhiteSpace(cfg.Model)) cfg.Model = meta.DefaultModel;
+            if (string.IsNullOrWhiteSpace(cfg.Model)) cfg.Model = meta.FallbackModel;
             if (string.IsNullOrWhiteSpace(cfg.BaseUrl)) cfg.BaseUrl = meta.DefaultBaseUrl;
         }
         return cfg;
     }
 
+    public void SetApiKey(AiProvider p, string? plaintext)
+    {
+        var cfg = GetProviderConfig(p);
+        cfg.ApiKey = SecretProtector.Protect(plaintext);
+    }
+
     public string ResolveApiKey(AiProvider p)
     {
         var cfg = GetProviderConfig(p);
-        if (!string.IsNullOrWhiteSpace(cfg.ApiKey)) return cfg.ApiKey.Trim();
+        var decrypted = SecretProtector.Unprotect(cfg.ApiKey);
+        if (!string.IsNullOrWhiteSpace(decrypted)) return decrypted;
         var env = Catalog[p].EnvVar;
         return string.IsNullOrWhiteSpace(env) ? "" : (Environment.GetEnvironmentVariable(env) ?? "").Trim();
     }
 
+    public bool HasStoredKey(AiProvider p) => !string.IsNullOrWhiteSpace(SecretProtector.Unprotect(GetProviderConfig(p).ApiKey));
+
     public bool HasUsableProvider(AiProvider p) =>
         !Catalog[p].RequiresApiKey || !string.IsNullOrWhiteSpace(ResolveApiKey(p));
+
+    public ModelInfo? ActiveModelInfo()
+    {
+        var cfg = GetProviderConfig(ActiveProvider);
+        return cfg.LiveModels.FirstOrDefault(m => string.Equals(m.Id, cfg.Model, StringComparison.OrdinalIgnoreCase));
+    }
 
     public string ActiveSummary()
     {
         var meta = Catalog[ActiveProvider];
         var cfg = GetProviderConfig(ActiveProvider);
-        return ActiveProvider == AiProvider.Offline ? "Offline Heat Picker" : $"{meta.DisplayName} · {cfg.Model}";
+        return ActiveProvider == AiProvider.Offline ? "Offline (No AI Key)" : $"{meta.DisplayName} · {cfg.Model}";
     }
 
     public static AppSettings Load()
@@ -133,7 +170,21 @@ public sealed class AppSettings
             if (File.Exists(AppPaths.SettingsFile))
             {
                 var s = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(AppPaths.SettingsFile), JsonOpts);
-                if (s != null) return s;
+                if (s != null)
+                {
+                    // Transparently upgrade any legacy plaintext keys to DPAPI on disk
+                    bool migrated = false;
+                    foreach (var kv in s.Providers)
+                    {
+                        if (!string.IsNullOrWhiteSpace(kv.Value.ApiKey) && !SecretProtector.IsProtected(kv.Value.ApiKey))
+                        {
+                            kv.Value.ApiKey = SecretProtector.Protect(kv.Value.ApiKey);
+                            migrated = true;
+                        }
+                    }
+                    if (migrated) s.Save();
+                    return s;
+                }
             }
         }
         catch { /* fall back to defaults */ }
@@ -142,10 +193,12 @@ public sealed class AppSettings
 
     public void Save()
     {
-        AppPaths.Ensure(Path.GetDirectoryName(AppPaths.SettingsFile)!);
-        File.WriteAllText(AppPaths.SettingsFile, JsonSerializer.Serialize(this, JsonOpts));
+        // Always ensure keys are DPAPI-protected before hitting disk
+        foreach (var kv in Providers)
+        {
+            if (!string.IsNullOrWhiteSpace(kv.Value.ApiKey) && !SecretProtector.IsProtected(kv.Value.ApiKey))
+                kv.Value.ApiKey = SecretProtector.Protect(kv.Value.ApiKey);
+        }
+        AtomicFile.WriteJson(AppPaths.SettingsFile, this, JsonOpts);
     }
-
-    public string ResolveOutputRoot() =>
-        string.IsNullOrWhiteSpace(OutputRoot) ? AppPaths.Jobs : AppPaths.Ensure(OutputRoot);
 }

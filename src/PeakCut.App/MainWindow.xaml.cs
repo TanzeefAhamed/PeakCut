@@ -5,10 +5,12 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
-using System.Windows.Shapes;
+using System.Windows.Media.Effects;
+using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Microsoft.Win32;
 using PeakCut.Core;
+using PeakCut.Core.Library;
 using PeakCut.Core.Pipeline;
 using PeakCut.Core.Tools;
 using Whisper.net.Ggml;
@@ -17,32 +19,117 @@ namespace PeakCut.App;
 
 public partial class MainWindow : Window
 {
-    private readonly AppSettings _settings;
+    private AppSettings _settings = new();
     private readonly ClipPipeline _pipeline = new();
     private CancellationTokenSource? _cts;
     private JobManifest? _currentJob;
-    private HeatMap? _lastHeat;
-    private readonly DispatcherTimer _playerTimer;
+    private ClipResult? _activeClip;
+    private string? _pendingDroppedSource;
+    private int _wizardStep = 1;
+    private bool _suppressProviderChange;
     private bool _isPlaying;
-    private AiProvider _editingProvider;
-    private bool _suppressProviderEvent;
+    private readonly Stopwatch _jobClock = new();
+    private readonly DispatcherTimer _playerTimer;
+    private readonly Stack<Action> _undoStack = new();
 
-    public MainWindow() : this(AppSettings.Load(), ToolLocator.Check()) { }
-
-    public MainWindow(AppSettings settings, IReadOnlyList<ToolStatus> tools)
+    public MainWindow()
     {
         InitializeComponent();
-        _settings = settings;
-        _editingProvider = settings.ActiveProvider;
         _playerTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
         _playerTimer.Tick += PlayerTimer_Tick;
-
-        LoadSettingsIntoUi();
-        PopulateDoctor(tools);
-        RefreshHistory();
+        Loaded += MainWindow_Loaded;
     }
 
-    // ==================== Window Chrome & Drag-Drop ====================
+    // ==================== Blurred Startup Loading Sequence ====================
+
+    private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
+    {
+        bool reduceAnimations = !SystemParameters.ClientAreaAnimation;
+        var bootSw = Stopwatch.StartNew();
+
+        await SetLoadingAsync("Loading settings…", 0.25, reduceAnimations);
+        _settings = await Task.Run(AppSettings.Load);
+
+        await SetLoadingAsync("Checking Library & previous jobs…", 0.52, reduceAnimations);
+        var libraryDir = _settings.ResolveLibraryFolder();
+        int migrated = await Task.Run(() => LibraryStore.MigrateLegacyJobs(libraryDir));
+
+        await SetLoadingAsync("Checking FFmpeg & media tools…", 0.78, reduceAnimations);
+        var tools = await Task.Run(ToolLocator.Check);
+
+        await SetLoadingAsync("Loading your library…", 0.94, reduceAnimations);
+        var projects = await Task.Run(() => LibraryStore.LoadProjects(libraryDir));
+
+        InitUiFromSettings(tools, projects);
+        if (migrated > 0)
+            HeaderStatus.Text = $"Copied {migrated} previous job(s) to Library";
+
+        if (!string.IsNullOrWhiteSpace(App.QaCaptureDir))
+        {
+            await RunQaScreenshotTourAsync(App.QaCaptureDir!);
+            Application.Current.Shutdown(0);
+            return;
+        }
+
+        // Minimum ~1.5 s display time so the reveal feels intentional without fake extra waiting
+        var remainingMs = Math.Max(0, 1500 - (int)bootSw.ElapsedMilliseconds);
+        await SetLoadingAsync("Ready", 1.0, reduceAnimations);
+        if (remainingMs > 0) await Task.Delay(remainingMs);
+
+        RevealWorkspace(reduceAnimations);
+
+        if (!_settings.FirstRunCompleted)
+            OpenWizard();
+    }
+
+    private async Task SetLoadingAsync(string status, double fraction, bool instant)
+    {
+        LoadingStatusText.Text = status;
+        double targetW = Math.Max(20, 280 * Math.Clamp(fraction, 0, 1));
+        if (instant)
+        {
+            LoadingBarFill.Width = targetW;
+        }
+        else
+        {
+            LoadingBarFill.BeginAnimation(WidthProperty, new DoubleAnimation(targetW, TimeSpan.FromMilliseconds(220))
+            {
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+            });
+        }
+        await Task.Yield();
+    }
+
+    private void RevealWorkspace(bool instant)
+    {
+        if (instant)
+        {
+            WorkspaceBlur.Radius = 0;
+            LoadingOverlay.Opacity = 0;
+            LoadingOverlay.Visibility = Visibility.Collapsed;
+            LoadingOverlay.IsHitTestVisible = false;
+            return;
+        }
+
+        var blurAnim = new DoubleAnimation(24, 0, TimeSpan.FromMilliseconds(460))
+        {
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+        };
+        WorkspaceBlur.BeginAnimation(BlurEffect.RadiusProperty, blurAnim);
+
+        var fade = new DoubleAnimation(1, 0, TimeSpan.FromMilliseconds(380))
+        {
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+        };
+        fade.Completed += (_, _) =>
+        {
+            LoadingOverlay.Visibility = Visibility.Collapsed;
+            LoadingOverlay.IsHitTestVisible = false;
+        };
+        LoadingOverlay.BeginAnimation(OpacityProperty, fade);
+    }
+
+    // ==================== Window Chrome & Keyboard Shortcuts ====================
 
     private void TitleBar_MouseDown(object sender, MouseButtonEventArgs e)
     {
@@ -57,87 +144,159 @@ public partial class MainWindow : Window
     private void ToggleMaximize() =>
         WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
 
+    private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (LoadingOverlay.Visibility == Visibility.Visible || WizardOverlay.Visibility == Visibility.Visible)
+            return;
+
+        // Ignore playback shortcuts while typing in text inputs
+        bool typing = Keyboard.FocusedElement is TextBox or PasswordBox;
+
+        if (e.Key == Key.Z && Keyboard.Modifiers == ModifierKeys.Control && ScreenStudio.Visibility == Visibility.Visible && !typing)
+        {
+            StudioUndo_Click(this, new RoutedEventArgs());
+            e.Handled = true;
+            return;
+        }
+
+        if (typing || ScreenStudio.Visibility != Visibility.Visible) return;
+
+        if (e.Key == Key.Space)
+        {
+            PlayPause_Click(this, new RoutedEventArgs());
+            e.Handled = true;
+        }
+        else if (e.Key == Key.Left)
+        {
+            SeekRelative(-5);
+            e.Handled = true;
+        }
+        else if (e.Key == Key.Right)
+        {
+            SeekRelative(5);
+            e.Handled = true;
+        }
+    }
+
+    // ==================== Navigation (Sidebar has ONLY Home, Library, Settings) ====================
+
+    private void NavHome_Click(object sender, RoutedEventArgs e) => ShowScreen(ScreenHome);
+    private void NavLibrary_Click(object sender, RoutedEventArgs e) { RefreshLibrary(); ShowScreen(ScreenLibrary); }
+    private void NavSettings_Click(object sender, RoutedEventArgs e) { RefreshDoctor(); ShowScreen(ScreenSettings); }
+    private void ActiveAiFooter_Click(object sender, MouseButtonEventArgs e) { NavSettings.IsChecked = true; RefreshDoctor(); ShowScreen(ScreenSettings); }
+    private void StudioBackToLibrary_Click(object sender, RoutedEventArgs e) { NavLibrary.IsChecked = true; RefreshLibrary(); ShowScreen(ScreenLibrary); }
+
+    private void ShowScreen(UIElement target)
+    {
+        if (target != ScreenStudio) StopPlayer();
+
+        ScreenHome.Visibility = target == ScreenHome ? Visibility.Visible : Visibility.Collapsed;
+        ScreenWorking.Visibility = target == ScreenWorking ? Visibility.Visible : Visibility.Collapsed;
+        ScreenStudio.Visibility = target == ScreenStudio ? Visibility.Visible : Visibility.Collapsed;
+        ScreenLibrary.Visibility = target == ScreenLibrary ? Visibility.Visible : Visibility.Collapsed;
+        ScreenSettings.Visibility = target == ScreenSettings ? Visibility.Visible : Visibility.Collapsed;
+
+        // Clear sidebar check while inside automatic Working/Studio views
+        if (target == ScreenWorking || target == ScreenStudio)
+        {
+            NavHome.IsChecked = false;
+            NavLibrary.IsChecked = false;
+            NavSettings.IsChecked = false;
+        }
+
+        if (SystemParameters.ClientAreaAnimation)
+        {
+            ContentHost.BeginAnimation(OpacityProperty, new DoubleAnimation(0.25, 1.0, TimeSpan.FromMilliseconds(180)));
+            ContentSlide.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(8, 0, TimeSpan.FromMilliseconds(200))
+            {
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+            });
+        }
+    }
+
+    // ==================== Home: Drop Video Starts Immediately; "Make 2 Shorts" Only For Links ====================
+
     private void Window_DragOver(object sender, DragEventArgs e)
     {
-        e.Effects = e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy : DragDropEffects.None;
+        bool ok = e.Data.GetDataPresent(DataFormats.FileDrop);
+        e.Effects = ok ? DragDropEffects.Copy : DragDropEffects.None;
+        if (ok) DropZone.BorderBrush = (Brush)FindResource("PeakBlue");
         e.Handled = true;
     }
 
     private void Window_Drop(object sender, DragEventArgs e)
     {
+        DropZone.BorderBrush = (Brush)FindResource("DividerBrush");
         if (e.Data.GetData(DataFormats.FileDrop) is string[] files && files.Length > 0)
-        {
-            SourceInput.Text = files[0];
-            NavStudio.IsChecked = true;
-        }
+            StartOrSetupFirst(files[0]);
     }
 
-    private void BrowseFile_Click(object sender, RoutedEventArgs e)
+    private void DropZone_Click(object sender, MouseButtonEventArgs e)
     {
         var dlg = new OpenFileDialog
         {
-            Title = "Choose a video or stream recording",
+            Title = "Choose a video to turn into 2 shorts",
             Filter = "Video Files|*.mp4;*.mkv;*.mov;*.webm;*.avi|All Files|*.*"
         };
-        if (dlg.ShowDialog() == true) SourceInput.Text = dlg.FileName;
+        if (dlg.ShowDialog() == true)
+            StartOrSetupFirst(dlg.FileName);
     }
 
-    private void ActiveBrainCard_Click(object sender, RoutedEventArgs e) => NavSettings.IsChecked = true;
+    private void LinkInput_TextChanged(object sender, TextChangedEventArgs e) =>
+        MakeFromLinkBtn.IsEnabled = !string.IsNullOrWhiteSpace(LinkInput.Text);
 
-    // ==================== Navigation with Smooth Transitions ====================
-
-    private void Nav_Changed(object sender, RoutedEventArgs e)
+    private void MakeFromLink_Click(object sender, RoutedEventArgs e)
     {
-        if (!IsLoaded) return;
-        ViewStudio.Visibility = NavStudio.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
-        ViewReview.Visibility = NavReview.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
-        ViewHistory.Visibility = NavHistory.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
-        ViewSettings.Visibility = NavSettings.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
-
-        if (NavHistory.IsChecked == true) RefreshHistory();
-        if (NavReview.IsChecked != true) StopPlayer();
-
-        ContentHost.BeginAnimation(OpacityProperty, new DoubleAnimation(0.2, 1.0, TimeSpan.FromMilliseconds(200)));
-        ContentSlide.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(10, 0, TimeSpan.FromMilliseconds(220))
+        var url = LinkInput.Text.Trim();
+        if (!Fetcher.LooksLikeUrl(url))
         {
-            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
-        });
-    }
-
-    // ==================== Pipeline Execution ====================
-
-    private async void RunPipeline_Click(object sender, RoutedEventArgs e)
-    {
-        var source = SourceInput.Text.Trim();
-        if (string.IsNullOrWhiteSpace(source))
-        {
-            MessageBox.Show("Drop a video file or paste a YouTube/Twitch link first.", "PeakCut", MessageBoxButton.OK, MessageBoxImage.Information);
+            ShowHomeError("That does not look like a web link.", "Paste a full URL starting with https:// (for example a YouTube or Twitch link), or drop a local video file in the box above.");
             return;
         }
+        StartOrSetupFirst(url);
+    }
 
-        ResetStageCards();
-        RunButton.IsEnabled = false;
-        CancelButton.Visibility = Visibility.Visible;
-        HeaderStatus.Text = "Running pipeline…";
-        RunEtaText.Text = $"Using {_settings.ActiveSummary()}…";
+    private void StartOrSetupFirst(string source)
+    {
+        HideHomeError();
+        if (!_settings.FirstRunCompleted)
+        {
+            _pendingDroppedSource = source;
+            OpenWizard();
+            return;
+        }
+        _ = RunJobAsync(source);
+    }
+
+    private void ShowHomeError(string title, string fix)
+    {
+        HomeErrorTitle.Text = title;
+        HomeErrorFix.Text = fix;
+        HomeErrorBanner.Visibility = Visibility.Visible;
+    }
+
+    private void HideHomeError() => HomeErrorBanner.Visibility = Visibility.Collapsed;
+
+    // ==================== Working Screen & Pipeline Execution ====================
+
+    private async Task RunJobAsync(string source)
+    {
+        ResetWorkingScreen(source);
+        ShowScreen(ScreenWorking);
+
         _cts = new CancellationTokenSource();
-
-        int maxClips = int.TryParse((MaxClipsCombo.SelectedItem as ComboBoxItem)?.Content?.ToString(), out var mc) ? mc : 4;
-        var layout = ParseCombo<LayoutMode>(LayoutCombo, LayoutMode.Auto);
-        var platform = ParseCombo<TargetPlatform>(PlatformCombo, TargetPlatform.TikTok);
-        var style = ParseCombo<ContentStyle>(StyleCombo, ContentStyle.GamingStream);
-        var captionTheme = ParseCombo<CaptionTheme>(CaptionThemeCombo, CaptionTheme.ViralYellow);
-        double.TryParse(MinutesInput.Text.Trim(), out var mins);
+        _jobClock.Restart();
+        HeaderStatus.Text = "Working…";
 
         var opts = new JobOptions
         {
             Source = source,
-            MaxClips = maxClips,
-            Layout = layout,
-            Platform = platform,
-            Style = style,
-            CaptionTheme = captionTheme,
-            AnalyseFirstMinutes = Math.Max(0, mins),
+            MaxClips = 2,
+            Layout = ParseCombo(LayoutCombo, LayoutMode.Auto),
+            Platform = ParseCombo(PlatformCombo, TargetPlatform.Auto),
+            Style = ParseCombo(StyleCombo, ContentStyle.Auto),
+            CaptionTheme = ParseCombo(CaptionThemeCombo, CaptionTheme.Auto),
+            AnalyseFirstMinutes = double.TryParse(MinutesInput.Text.Trim(), out var mins) ? Math.Max(0, mins) : 0,
             HookBanner = HookBannerCheck.IsChecked == true
         };
 
@@ -145,195 +304,231 @@ public partial class MainWindow : Window
         try
         {
             var manifest = await _pipeline.RunAsync(opts, _settings, progress, _cts.Token);
-            TotalElapsedText.Text = $"TOTAL {manifest.TotalSeconds:0.0}s";
-            OverallProgress.Value = 100;
-            HeaderStatus.Text = $"Done · {manifest.Clips.Count} clip(s)";
-            RunEtaText.Text = $"Finished in {manifest.TotalSeconds:0.0}s";
+            WorkingProgress.Value = 100;
+            WorkingPercentText.Text = "100%";
+            HeaderStatus.Text = $"Finished in {manifest.TotalSeconds:0.0}s";
 
-            LoadJobIntoReview(manifest);
-            RefreshHistory();
-            NavReview.IsChecked = true;
+            RefreshLibrary();
+            OpenInStudio(manifest);
         }
         catch (OperationCanceledException)
         {
             HeaderStatus.Text = "Cancelled";
-            RunEtaText.Text = "Run cancelled.";
+            NavHome.IsChecked = true;
+            ShowScreen(ScreenHome);
         }
         catch (Exception ex)
         {
-            HeaderStatus.Text = "Error";
-            RunEtaText.Text = ex.Message;
-            MessageBox.Show(ex.Message, "PeakCut Pipeline Error", MessageBoxButton.OK, MessageBoxImage.Warning);
+            HeaderStatus.Text = "Stopped with error";
+            NavHome.IsChecked = true;
+            ShowScreen(ScreenHome);
+            ShowHomeError("PeakCut could not finish this video.", ExplainFix(ex));
         }
         finally
         {
-            RunButton.IsEnabled = true;
-            CancelButton.Visibility = Visibility.Collapsed;
+            _jobClock.Stop();
             _cts?.Dispose();
             _cts = null;
         }
     }
 
-    private void CancelPipeline_Click(object sender, RoutedEventArgs e) => _cts?.Cancel();
+    private void CancelJob_Click(object sender, RoutedEventArgs e)
+    {
+        CancelJobBtn.IsEnabled = false;
+        CancelJobBtn.Content = "Cancelling…";
+        _cts?.Cancel();
+    }
+
+    private void ResetWorkingScreen(string source)
+    {
+        WorkingSourceTitle.Text = Fetcher.LooksLikeUrl(source) ? source : System.IO.Path.GetFileName(source);
+        WorkingProgress.Value = 0;
+        WorkingPercentText.Text = "0%";
+        WorkingEtaText.Text = "";
+        CancelJobBtn.IsEnabled = true;
+        CancelJobBtn.Content = "Cancel";
+
+        var muted = (Brush)FindResource("MutedText");
+        foreach (var (icon, msg) in AllStepRows())
+        {
+            icon.Text = "○";
+            icon.Foreground = muted;
+            msg.Text = "Waiting";
+        }
+    }
 
     private void OnPipelineEvent(PipelineEvent ev)
     {
-        var (card, label) = ev.Stage switch
+        var (icon, msg) = ev.Stage switch
         {
-            Stage.Fetch => (StageCardFetch, StageFetchMsg),
-            Stage.Transcribe => (StageCardTranscribe, StageTranscribeMsg),
-            Stage.Heat => (StageCardHeat, StageHeatMsg),
-            Stage.Pick => (StageCardPick, StagePickMsg),
-            Stage.Layouts => (StageCardLayouts, StageLayoutsMsg),
-            Stage.Render => (StageCardRender, StageRenderMsg),
-            _ => (StageCardFetch, StageFetchMsg)
+            Stage.Fetch => (StepIconFetch, StepMsgFetch),
+            Stage.Transcribe => (StepIconTranscribe, StepMsgTranscribe),
+            Stage.Heat => (StepIconHeat, StepMsgHeat),
+            Stage.Pick => (StepIconPick, StepMsgPick),
+            Stage.Layouts => (StepIconLayouts, StepMsgLayouts),
+            Stage.Render => (StepIconRender, StepMsgRender),
+            _ => (StepIconFetch, StepMsgFetch)
         };
 
-        label.Text = ev.State == StageState.Done ? $"✓ {ev.Message} ({ev.ElapsedSeconds:0.0}s)" : ev.Message;
-        label.Foreground = ev.State == StageState.Done
-            ? (Brush)FindResource("GreenBrush")
-            : (Brush)FindResource("TextBrush");
-        card.BorderBrush = ev.State == StageState.Done
-            ? (Brush)FindResource("GreenBrush")
-            : (Brush)FindResource("AccentBrush");
+        if (ev.State == StageState.Done)
+        {
+            icon.Text = "✓";
+            icon.Foreground = (Brush)FindResource("OkBrush");
+            msg.Text = $"{ev.Message} ({ev.ElapsedSeconds:0.0}s)";
+        }
+        else
+        {
+            icon.Text = "●";
+            icon.Foreground = (Brush)FindResource("PeakBlue");
+            msg.Text = ev.Message;
+        }
 
         int idx = (int)ev.Stage;
-        double p = ev.Progress < 0 ? 0.5 : Math.Clamp(ev.Progress, 0, 1);
-        OverallProgress.Value = ((idx + p) / 6.0) * 100.0;
-        HeaderStatus.Text = $"{ev.Stage}: {ev.Message}";
+        double stageFrac = ev.Progress < 0 ? 0.5 : Math.Clamp(ev.Progress, 0, 1);
+        double overall = Math.Clamp((idx + stageFrac) / 6.0, 0, 0.99);
+        WorkingProgress.Value = overall * 100.0;
+        WorkingPercentText.Text = $"{overall * 100:0}%";
 
-        if (ev.Stage == Stage.Heat && ev.Payload is HeatMap hm)
+        // Show time remaining ONLY when measured from real progress (>12%)
+        if (overall >= 0.12 && _jobClock.Elapsed.TotalSeconds >= 2.0)
         {
-            _lastHeat = hm;
-            DrawHeatGraph(hm);
+            double remaining = _jobClock.Elapsed.TotalSeconds * (1.0 - overall) / overall;
+            WorkingEtaText.Text = remaining >= 60
+                ? $"About {(int)(remaining / 60)}m {(int)(remaining % 60)}s remaining"
+                : $"About {Math.Max(1, (int)remaining)}s remaining";
         }
     }
 
-    private void ResetStageCards()
+    private (TextBlock Icon, TextBlock Msg)[] AllStepRows() =>
+    [
+        (StepIconFetch, StepMsgFetch), (StepIconTranscribe, StepMsgTranscribe),
+        (StepIconHeat, StepMsgHeat), (StepIconPick, StepMsgPick),
+        (StepIconLayouts, StepMsgLayouts), (StepIconRender, StepMsgRender)
+    ];
+
+    private static string ExplainFix(Exception ex)
     {
-        var border = (Brush)FindResource("BorderBrush");
-        var muted = (Brush)FindResource("MutedBrush");
-        foreach (var (c, t) in new[]
-                 {
-                     (StageCardFetch, StageFetchMsg), (StageCardTranscribe, StageTranscribeMsg),
-                     (StageCardHeat, StageHeatMsg), (StageCardPick, StagePickMsg),
-                     (StageCardLayouts, StageLayoutsMsg), (StageCardRender, StageRenderMsg)
-                 })
-        {
-            c.BorderBrush = border;
-            t.Text = "Waiting";
-            t.Foreground = muted;
-        }
-        OverallProgress.Value = 0;
-        TotalElapsedText.Text = "";
+        var msg = ex.Message;
+        if (msg.Contains("ffmpeg", StringComparison.OrdinalIgnoreCase))
+            return $"{msg} — Install FFmpeg with: winget install Gyan.FFmpeg, then restart PeakCut.";
+        if (msg.Contains("not found", StringComparison.OrdinalIgnoreCase))
+            return $"{msg} — Check that the file still exists and was not moved.";
+        return $"{msg} — Check Settings to verify your AI key or switch to Offline mode, then try again.";
     }
 
-    // ==================== Live Hype Heat Graph ====================
+    // ==================== Studio (Clip 1 / Clip 2, 9:16 Player, /10 Score, Export, Undo) ====================
 
-    private void HeatCanvas_SizeChanged(object sender, SizeChangedEventArgs e)
-    {
-        if (_lastHeat != null) DrawHeatGraph(_lastHeat);
-    }
-
-    private void DrawHeatGraph(HeatMap hm)
-    {
-        HeatCanvas.Children.Clear();
-        if (hm.Points.Count == 0 || HeatCanvas.ActualWidth < 20) return;
-
-        double w = HeatCanvas.ActualWidth;
-        double h = HeatCanvas.ActualHeight;
-        double max = Math.Max(1.0, hm.MaxHeat);
-        var peakSet = hm.Peaks.Select(p => p.Second).ToHashSet();
-
-        int bars = Math.Min(140, hm.Points.Count);
-        double barW = w / bars;
-        var accent = (Brush)FindResource("AccentBrush");
-        var dim = new SolidColorBrush(Color.FromRgb(56, 68, 94));
-
-        for (int i = 0; i < bars; i++)
-        {
-            int a = (int)((long)i * hm.Points.Count / bars);
-            int b = Math.Max(a + 1, (int)((long)(i + 1) * hm.Points.Count / bars));
-            double val = 0;
-            bool isPeak = false;
-            for (int k = a; k < b && k < hm.Points.Count; k++)
-            {
-                if (hm.Points[k].Heat > val) val = hm.Points[k].Heat;
-                if (peakSet.Contains(k)) isPeak = true;
-            }
-
-            double bh = Math.Max(3, (val / max) * (h - 24));
-            var rect = new Rectangle
-            {
-                Width = Math.Max(2, barW - 2),
-                Height = bh,
-                RadiusX = 2,
-                RadiusY = 2,
-                Fill = isPeak ? accent : dim
-            };
-            Canvas.SetLeft(rect, i * barW + 1);
-            Canvas.SetTop(rect, h - bh);
-            HeatCanvas.Children.Add(rect);
-
-            if (isPeak && val >= max * 0.78)
-            {
-                var lbl = new TextBlock
-                {
-                    Text = $"{val:0.00}x",
-                    FontFamily = new FontFamily("Consolas"),
-                    FontSize = 10,
-                    FontWeight = FontWeights.Bold,
-                    Foreground = accent
-                };
-                Canvas.SetLeft(lbl, Math.Clamp(i * barW - 10, 2, w - 38));
-                Canvas.SetTop(lbl, Math.Max(2, h - bh - 16));
-                HeatCanvas.Children.Add(lbl);
-            }
-        }
-
-        HeatSummaryText.Text = $"{hm.Peaks.Count} peak(s) · max {hm.MaxHeat:0.00}x average";
-    }
-
-    // ==================== Clip Review & Locked-Until-Watched ====================
-
-    private void LoadJobIntoReview(JobManifest job)
+    private void OpenInStudio(JobManifest job)
     {
         _currentJob = job;
-        ReviewJobTitle.Text = $"{job.Title} · {job.Clips.Count} clip(s) · {job.Platform}";
-        ClipsList.ItemsSource = job.Clips.Select(c => new ClipVm(c)).ToList();
-        if (ClipsList.Items.Count > 0) ClipsList.SelectedIndex = 0;
+        _undoStack.Clear();
+        StudioUndoBtn.IsEnabled = false;
+        StudioProjectTitle.Text = job.Title;
+
+        ClipTabsPanel.Children.Clear();
+        for (int i = 0; i < job.Clips.Count; i++)
+        {
+            var clip = job.Clips[i];
+            var tab = new RadioButton
+            {
+                Content = $"Clip {clip.Index}",
+                Style = (Style)FindResource("ClipTabButton"),
+                GroupName = "StudioClipTabs",
+                IsChecked = i == 0,
+                Tag = clip
+            };
+            tab.Checked += (_, _) => SelectStudioClip(clip);
+            ClipTabsPanel.Children.Add(tab);
+        }
+
+        if (job.Clips.Count > 0) SelectStudioClip(job.Clips[0]);
+        else ClearStudioClip();
+
+        ShowScreen(ScreenStudio);
     }
 
-    private void ClipsList_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    private void SelectStudioClip(ClipResult clip)
     {
         StopPlayer();
-        if (ClipsList.SelectedItem is not ClipVm vm) return;
+        _activeClip = clip;
 
-        InspectorHook.Text = $"Hook: {vm.Clip.Hook}";
-        InspectorCaption.Text = string.IsNullOrWhiteSpace(vm.Clip.Hashtags)
-            ? vm.Clip.Caption
-            : $"{vm.Clip.Caption}\n\n{vm.Clip.Hashtags}";
-        UpdateApproveButton(vm.Clip);
+        StudioClipScore.Text = clip.FormattedScore; // honest X.X / 10 until Phase 2 rubric
+        StudioClipMeta.Text = $"{clip.Duration:0}s · {clip.Layout} framing · Phase 1 score (out of {clip.ScoreScale})";
+        StudioClipTitle.Text = clip.Title;
+        StudioClipWhy.Text = clip.Why;
+        StudioClipHook.Text = clip.Hook;
+        StudioClipCaption.Text = string.IsNullOrWhiteSpace(clip.Hashtags)
+            ? clip.Caption
+            : $"{clip.Caption}\n\n{clip.Hashtags}";
+        UpdateStudioApprovalUi(clip);
 
-        if (File.Exists(vm.Clip.VideoPath))
+        if (File.Exists(clip.VideoPath))
         {
-            ClipPlayer.Source = new Uri(vm.Clip.VideoPath);
+            ClipPlayer.Source = new Uri(clip.VideoPath);
             ClipPlayer.Position = TimeSpan.Zero;
             ClipPlayer.Play();
             _isPlaying = true;
-            PlayPauseBtn.Content = "⏸ Pause";
+            PlayPauseBtn.Content = "Pause";
             _playerTimer.Start();
         }
     }
 
-    private void ClipPlayer_MediaOpened(object sender, RoutedEventArgs e) => WatchProgress.Value = 0;
+    private void ClearStudioClip()
+    {
+        _activeClip = null;
+        StudioClipScore.Text = "—";
+        StudioClipMeta.Text = "No clips were generated for this video.";
+        StudioClipTitle.Text = "No moments met the minimum length";
+        StudioClipWhy.Text = "Try a longer video or check that the audio contains clear speech.";
+        StudioClipHook.Text = "—";
+        StudioClipCaption.Text = "";
+        ExportClipBtn.IsEnabled = false;
+    }
+
+    private void UpdateStudioApprovalUi(ClipResult clip)
+    {
+        if (clip.Status == ClipStatus.Approved)
+        {
+            ExportClipBtn.IsEnabled = true;
+            ExportClipBtn.Content = "Export Again";
+            StudioStatusText.Text = "Approved";
+            StudioStatusText.Foreground = (Brush)FindResource("OkBrush");
+        }
+        else if (clip.Status == ClipStatus.Rejected)
+        {
+            ExportClipBtn.IsEnabled = clip.WatchedFraction >= 0.6;
+            ExportClipBtn.Content = ExportClipBtn.IsEnabled ? "Export Short" : "Watch clip to unlock Export";
+            StudioStatusText.Text = "Skipped";
+            StudioStatusText.Foreground = (Brush)FindResource("WarnBrush");
+        }
+        else if (clip.WatchedFraction >= 0.6)
+        {
+            ExportClipBtn.IsEnabled = true;
+            ExportClipBtn.Content = "Export Short";
+            StudioStatusText.Text = "Ready to export";
+            StudioStatusText.Foreground = (Brush)FindResource("OkBrush");
+        }
+        else
+        {
+            ExportClipBtn.IsEnabled = false;
+            ExportClipBtn.Content = "Watch clip to unlock Export";
+            StudioStatusText.Text = "Watch to unlock export";
+            StudioStatusText.Foreground = (Brush)FindResource("MutedText");
+        }
+    }
+
+    private void ClipPlayer_MediaOpened(object sender, RoutedEventArgs e)
+    {
+        SeekSlider.Value = 0;
+        UpdateTimeLabel();
+    }
 
     private void ClipPlayer_MediaEnded(object sender, RoutedEventArgs e)
     {
-        if (ClipsList.SelectedItem is ClipVm vm)
+        if (_activeClip != null)
         {
-            vm.Clip.WatchedFraction = 1.0;
-            UpdateApproveButton(vm.Clip);
+            _activeClip.WatchedFraction = 1.0;
+            UpdateStudioApprovalUi(_activeClip);
         }
         ClipPlayer.Position = TimeSpan.Zero;
         ClipPlayer.Play();
@@ -347,20 +542,48 @@ public partial class MainWindow : Window
         if (total <= 0) return;
 
         var frac = Math.Clamp(pos / total, 0, 1);
-        WatchProgress.Value = frac * 100;
-        WatchTimeText.Text = $"{(int)pos / 60}:{(int)pos % 60:00}";
+        SeekSlider.Value = frac * 100;
+        UpdateTimeLabel();
 
-        if (ClipsList.SelectedItem is ClipVm vm && frac > vm.Clip.WatchedFraction)
+        if (_activeClip != null && frac > _activeClip.WatchedFraction)
         {
-            vm.Clip.WatchedFraction = frac;
-            if (frac >= 0.6) UpdateApproveButton(vm.Clip);
+            _activeClip.WatchedFraction = frac;
+            if (frac >= 0.6) UpdateStudioApprovalUi(_activeClip);
         }
+    }
+
+    private void UpdateTimeLabel()
+    {
+        var pos = ClipPlayer.Position;
+        var dur = ClipPlayer.NaturalDuration.HasTimeSpan ? ClipPlayer.NaturalDuration.TimeSpan : TimeSpan.Zero;
+        PlayerTimeText.Text = $"{(int)pos.TotalMinutes}:{pos.Seconds:00} / {(int)dur.TotalMinutes}:{dur.Seconds:00}";
     }
 
     private void PlayPause_Click(object sender, RoutedEventArgs e)
     {
-        if (_isPlaying) { ClipPlayer.Pause(); _isPlaying = false; PlayPauseBtn.Content = "▶ Play"; }
-        else { ClipPlayer.Play(); _isPlaying = true; PlayPauseBtn.Content = "⏸ Pause"; }
+        if (_activeClip == null) return;
+        if (_isPlaying) { ClipPlayer.Pause(); _isPlaying = false; PlayPauseBtn.Content = "Play"; }
+        else { ClipPlayer.Play(); _isPlaying = true; PlayPauseBtn.Content = "Pause"; }
+    }
+
+    private void SeekBack_Click(object sender, RoutedEventArgs e) => SeekRelative(-5);
+    private void SeekForward_Click(object sender, RoutedEventArgs e) => SeekRelative(5);
+
+    private void SeekRelative(double deltaSeconds)
+    {
+        if (!ClipPlayer.NaturalDuration.HasTimeSpan) return;
+        var dur = ClipPlayer.NaturalDuration.TimeSpan.TotalSeconds;
+        var target = Math.Clamp(ClipPlayer.Position.TotalSeconds + deltaSeconds, 0, dur);
+        ClipPlayer.Position = TimeSpan.FromSeconds(target);
+        UpdateTimeLabel();
+    }
+
+    private void SeekSlider_Seek(object sender, MouseButtonEventArgs e)
+    {
+        if (!ClipPlayer.NaturalDuration.HasTimeSpan) return;
+        var dur = ClipPlayer.NaturalDuration.TimeSpan.TotalSeconds;
+        ClipPlayer.Position = TimeSpan.FromSeconds(dur * (SeekSlider.Value / 100.0));
+        UpdateTimeLabel();
     }
 
     private void StopPlayer()
@@ -368,303 +591,575 @@ public partial class MainWindow : Window
         _playerTimer.Stop();
         ClipPlayer.Stop();
         _isPlaying = false;
-        PlayPauseBtn.Content = "▶ Play";
+        PlayPauseBtn.Content = "Play";
     }
 
-    private void UpdateApproveButton(ClipResult clip)
+    private void ExportClip_Click(object sender, RoutedEventArgs e)
     {
-        if (clip.Status == ClipStatus.Approved)
-        {
-            ApproveBtn.IsEnabled = true;
-            ApproveBtn.Content = "✓ Approved & Exported";
-        }
-        else if (clip.WatchedFraction >= 0.6)
-        {
-            ApproveBtn.IsEnabled = true;
-            ApproveBtn.Content = "✓ Approve & Export to Ready Folder";
-        }
-        else
-        {
-            ApproveBtn.IsEnabled = false;
-            ApproveBtn.Content = "🔒 Watch Clip to Unlock Approve";
-        }
-    }
+        if (_currentJob == null || _activeClip == null) return;
+        var prevStatus = _activeClip.Status;
+        var clip = _activeClip;
+        var job = _currentJob;
 
-    private void ApproveClip_Click(object sender, RoutedEventArgs e)
-    {
-        if (_currentJob == null || ClipsList.SelectedItem is not ClipVm vm) return;
-        var dest = ClipPipeline.ApproveClip(_currentJob, vm.Clip);
-        UpdateApproveButton(vm.Clip);
-        ClipsList.Items.Refresh();
-        HeaderStatus.Text = $"Exported: {System.IO.Path.GetFileName(dest)}";
+        var dlg = new SaveFileDialog
+        {
+            Title = "Export vertical short",
+            Filter = "MP4 Video|*.mp4",
+            FileName = LibraryStore.SanitizeFolderName($"{clip.Index:00}_{clip.Title}") + ".mp4"
+        };
+        if (dlg.ShowDialog() != true) return;
+
+        var dest = ClipPipeline.ApproveClip(job, clip, dlg.FileName);
+        PushUndo(() =>
+        {
+            clip.Status = prevStatus;
+            LibraryStore.SaveManifest(job.ProjectDir, job);
+            if (_activeClip == clip) UpdateStudioApprovalUi(clip);
+        });
+        UpdateStudioApprovalUi(clip);
+        HeaderStatus.Text = $"Exported {System.IO.Path.GetFileName(dest)}";
     }
 
     private void RejectClip_Click(object sender, RoutedEventArgs e)
     {
-        if (_currentJob == null || ClipsList.SelectedItem is not ClipVm vm) return;
-        ClipPipeline.RejectClip(_currentJob, vm.Clip);
-        ClipsList.Items.Refresh();
+        if (_currentJob == null || _activeClip == null) return;
+        var prevStatus = _activeClip.Status;
+        var clip = _activeClip;
+        var job = _currentJob;
+
+        ClipPipeline.RejectClip(job, clip);
+        PushUndo(() =>
+        {
+            clip.Status = prevStatus;
+            LibraryStore.SaveManifest(job.ProjectDir, job);
+            if (_activeClip == clip) UpdateStudioApprovalUi(clip);
+        });
+        UpdateStudioApprovalUi(clip);
     }
 
-    private void CopyCaption_Click(object sender, RoutedEventArgs e)
+    private void CopyPostPack_Click(object sender, RoutedEventArgs e)
     {
-        if (ClipsList.SelectedItem is not ClipVm vm) return;
-        var pack = $"{vm.Clip.Title}\n\n{vm.Clip.Caption}\n\n{vm.Clip.Hashtags}".Trim();
+        if (_activeClip == null) return;
+        var pack = $"{_activeClip.Title}\n\n{_activeClip.Caption}\n\n{_activeClip.Hashtags}".Trim();
         Clipboard.SetText(pack);
-        HeaderStatus.Text = "Copied Title + Caption + Hashtags!";
+        HeaderStatus.Text = "Copied title, caption & hashtags";
     }
 
-    private void OpenReviewHtml_Click(object sender, RoutedEventArgs e)
+    private void PushUndo(Action undo)
     {
-        if (_currentJob?.ReviewSheetPath is { } p && File.Exists(p))
-            Process.Start(new ProcessStartInfo(p) { UseShellExecute = true });
+        _undoStack.Push(undo);
+        StudioUndoBtn.IsEnabled = _undoStack.Count > 0;
     }
 
-    private void OpenJobFolder_Click(object sender, RoutedEventArgs e)
+    private void StudioUndo_Click(object sender, RoutedEventArgs e)
     {
-        if (_currentJob?.ReviewSheetPath is { } p && File.Exists(p))
-            Process.Start(new ProcessStartInfo("explorer.exe", System.IO.Path.GetDirectoryName(p)!) { UseShellExecute = true });
+        if (_undoStack.Count == 0) return;
+        _undoStack.Pop().Invoke();
+        StudioUndoBtn.IsEnabled = _undoStack.Count > 0;
+        HeaderStatus.Text = "Undid last change";
     }
 
-    // ==================== Multi-Provider BYOK AI Hub ====================
-
-    private void LoadSettingsIntoUi()
+    private void OpenProjectFolder_Click(object sender, RoutedEventArgs e)
     {
-        SelectCombo(WhisperModelCombo, _settings.WhisperModel.ToString());
-        SelectCombo(PlatformCombo, _settings.DefaultPlatform.ToString());
-        SelectCombo(StyleCombo, _settings.DefaultStyle.ToString());
-        SelectCombo(CaptionThemeCombo, _settings.DefaultCaptionTheme.ToString());
+        if (_currentJob != null && Directory.Exists(_currentJob.ProjectDir))
+            Process.Start(new ProcessStartInfo("explorer.exe", _currentJob.ProjectDir) { UseShellExecute = true });
+    }
+
+    // ==================== Library Screen ====================
+
+    private void RefreshLibrary(List<JobManifest>? preloaded = null)
+    {
+        var libDir = _settings.ResolveLibraryFolder();
+        var projects = preloaded ?? LibraryStore.LoadProjects(libDir);
+        LibrarySubtitle.Text = $"{projects.Count} project(s) in {libDir}";
+        LibraryList.ItemsSource = projects.Select(p => new LibraryRowVm(p)).ToList();
+        LibraryEmptyText.Visibility = projects.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void OpenLibraryItem_Click(object sender, RoutedEventArgs e)
+    {
+        if ((sender as Button)?.Tag is LibraryRowVm vm) OpenInStudio(vm.Manifest);
+    }
+
+    private void DeleteLibraryItem_Click(object sender, RoutedEventArgs e)
+    {
+        if ((sender as Button)?.Tag is not LibraryRowVm vm) return;
+        var res = MessageBox.Show(
+            $"Delete '{vm.Title}' from your Library?\n\nFolder:\n{vm.Manifest.ProjectDir}\n\nThis removes the generated clips and cannot be undone. Your original source video is not touched.",
+            "Confirm Delete", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+        if (res != MessageBoxResult.Yes) return;
+
+        LibraryStore.DeleteProject(vm.Manifest.ProjectDir);
+        RefreshLibrary();
+        HeaderStatus.Text = $"Deleted {vm.Title}";
+    }
+
+    private void OpenLibraryFolder_Click(object sender, RoutedEventArgs e)
+    {
+        Process.Start(new ProcessStartInfo("explorer.exe", _settings.ResolveLibraryFolder()) { UseShellExecute = true });
+    }
+
+    // ==================== Settings & DPAPI Provider Management ====================
+
+    private void InitUiFromSettings(IReadOnlyList<ToolStatus> tools, List<JobManifest> projects)
+    {
+        _suppressProviderChange = true;
+        SettingsProviderCombo.ItemsSource = Enum.GetValues<AiProvider>()
+            .Select(p => new ProviderComboItem(p, AppSettings.Catalog[p].DisplayName)).ToList();
+        SettingsProviderCombo.DisplayMemberPath = nameof(ProviderComboItem.Label);
+
+        WizardProviderCombo.ItemsSource = Enum.GetValues<AiProvider>()
+            .Select(p => new ProviderComboItem(p, AppSettings.Catalog[p].DisplayName)).ToList();
+        WizardProviderCombo.DisplayMemberPath = nameof(ProviderComboItem.Label);
+
+        SelectProviderCombo(SettingsProviderCombo, _settings.ActiveProvider);
+        SelectProviderCombo(WizardProviderCombo, _settings.ActiveProvider);
+        _suppressProviderChange = false;
+
+        SettingsLibraryBox.Text = _settings.ResolveLibraryFolder();
+        SettingsCustomPromptBox.Text = _settings.CustomViralInstructions;
+        SelectComboText(WhisperModelCombo, _settings.WhisperModel.ToString());
         UseGpuCheck.IsChecked = _settings.UseGpu;
         HookBannerCheck.IsChecked = _settings.HookBanner;
-        CustomInstructionsBox.Text = _settings.CustomViralInstructions;
 
-        RefreshProviderList();
-        LoadProviderEditor(_editingProvider);
-        UpdateActiveBrainBadge();
+        LoadProviderIntoSettings(_settings.ActiveProvider);
+        UpdateSidebarAi();
+        PopulateDoctor(tools);
+        RefreshLibrary(projects);
     }
 
-    private void RefreshProviderList()
+    private void SettingsProviderCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        _suppressProviderEvent = true;
-        var green = (Brush)FindResource("GreenBrush");
-        var muted = (Brush)FindResource("MutedBrush");
-        var items = Enum.GetValues<AiProvider>().Select(p =>
-        {
-            var meta = AppSettings.Catalog[p];
-            bool ready = _settings.HasUsableProvider(p);
-            return new ProviderListItem(
-                p, meta.DisplayName, meta.Tagline,
-                ready ? green : muted,
-                p == _settings.ActiveProvider ? "ACTIVE" : "");
-        }).ToList();
-
-        ProviderList.ItemsSource = items;
-        ProviderList.SelectedItem = items.FirstOrDefault(x => x.Provider == _editingProvider);
-        _suppressProviderEvent = false;
+        if (_suppressProviderChange || SettingsProviderCombo.SelectedItem is not ProviderComboItem item) return;
+        LoadProviderIntoSettings(item.Provider);
     }
 
-    private void ProviderList_SelectionChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (_suppressProviderEvent || ProviderList.SelectedItem is not ProviderListItem item) return;
-        CommitProviderEditorToSettings();
-        _editingProvider = item.Provider;
-        LoadProviderEditor(_editingProvider);
-    }
-
-    private void LoadProviderEditor(AiProvider p)
+    private void LoadProviderIntoSettings(AiProvider p)
     {
         var meta = AppSettings.Catalog[p];
         var cfg = _settings.GetProviderConfig(p);
+        SettingsProviderHint.Text = meta.Tagline;
 
-        SelProviderTitle.Text = meta.DisplayName;
-        SelProviderSub.Text = meta.Tagline;
-        UseProviderBtn.Content = p == _settings.ActiveProvider ? "✓ Active AI Brain" : "Set as Active AI";
-        UseProviderBtn.IsEnabled = p != _settings.ActiveProvider;
+        bool needsKey = p != AiProvider.Offline;
+        SettingsApiKeyBox.IsEnabled = needsKey;
+        SettingsApiKeyBox.Password = _settings.ResolveApiKey(p);
+        SettingsKeyLabel.Text = _settings.HasStoredKey(p)
+            ? "API Key (encrypted with Windows DPAPI ✓)"
+            : (string.IsNullOrEmpty(meta.EnvVar) ? "API Key (optional)" : $"API Key (or {meta.EnvVar})");
+        SettingsGetKeyBtn.Visibility = string.IsNullOrEmpty(meta.KeyUrl) ? Visibility.Collapsed : Visibility.Visible;
 
-        ApiKeyLabel.Text = string.IsNullOrEmpty(meta.EnvVar)
-            ? "API Key (optional)"
-            : $"API Key (or set {meta.EnvVar} env var)";
-        ProviderApiKeyBox.Text = cfg.ApiKey;
-        ProviderApiKeyBox.IsEnabled = p != AiProvider.Offline;
-        GetKeyBtn.Visibility = string.IsNullOrEmpty(meta.KeyUrl) ? Visibility.Collapsed : Visibility.Visible;
+        SettingsBaseUrlBox.IsEnabled = needsKey;
+        SettingsBaseUrlBox.Text = cfg.BaseUrl;
 
-        ProviderBaseUrlBox.Text = cfg.BaseUrl;
-        ProviderBaseUrlBox.IsEnabled = p != AiProvider.Offline;
-
-        // Combine cached live models + curated presets
-        var models = cfg.CachedModels.Concat(meta.PresetModels).Distinct().ToList();
-        if (!string.IsNullOrWhiteSpace(cfg.Model) && !models.Contains(cfg.Model)) models.Insert(0, cfg.Model);
-        ProviderModelCombo.ItemsSource = models;
-        ProviderModelCombo.Text = cfg.Model;
-        ProviderModelCombo.IsEnabled = p != AiProvider.Offline;
-        FetchModelsBtn.IsEnabled = p != AiProvider.Offline;
-        ApiTestStatus.Text = "";
+        var modelIds = cfg.LiveModels.Select(m => m.Id).ToList();
+        if (!modelIds.Contains(cfg.Model)) modelIds.Insert(0, cfg.Model);
+        SettingsModelCombo.ItemsSource = modelIds;
+        SettingsModelCombo.Text = cfg.Model;
+        SettingsModelCombo.IsEnabled = needsKey;
+        FetchModelsBtn.IsEnabled = needsKey;
+        UpdateCapabilitiesLabel(p, cfg.Model);
     }
 
-    private void CommitProviderEditorToSettings()
+    private void SettingsModelCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        var cfg = _settings.GetProviderConfig(_editingProvider);
-        cfg.ApiKey = ProviderApiKeyBox.Text.Trim();
-        cfg.Model = string.IsNullOrWhiteSpace(ProviderModelCombo.Text)
-            ? AppSettings.Catalog[_editingProvider].DefaultModel
-            : ProviderModelCombo.Text.Trim();
-        cfg.BaseUrl = ProviderBaseUrlBox.Text.Trim();
+        if (SettingsProviderCombo.SelectedItem is ProviderComboItem item && SettingsModelCombo.SelectedItem is string id)
+            UpdateCapabilitiesLabel(item.Provider, id);
     }
 
-    private void SetActiveProvider_Click(object sender, RoutedEventArgs e)
+    private void UpdateCapabilitiesLabel(AiProvider p, string modelId)
     {
-        CommitProviderEditorToSettings();
-        _settings.ActiveProvider = _editingProvider;
-        SaveAllSettings();
-        RefreshProviderList();
-        LoadProviderEditor(_editingProvider);
-        UpdateActiveBrainBadge();
-        HeaderStatus.Text = $"Active AI: {_settings.ActiveSummary()}";
+        var cfg = _settings.GetProviderConfig(p);
+        var info = cfg.LiveModels.FirstOrDefault(m => string.Equals(m.Id, modelId, StringComparison.OrdinalIgnoreCase))
+                   ?? AiProviderClient.InferCapabilities(p, modelId);
+        ModelCapabilitiesText.Text = p == AiProvider.Offline
+            ? "Capabilities: Local audio loudness & speech speed"
+            : $"Capabilities: {info.CapabilitySummary}";
+    }
+
+    private void ChangeLibraryFolder_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new OpenFolderDialog { Title = "Choose your PeakCut Library folder", InitialDirectory = _settings.ResolveLibraryFolder() };
+        if (dlg.ShowDialog() != true) return;
+        _settings.LibraryFolder = dlg.FolderName;
+        _settings.Save();
+        SettingsLibraryBox.Text = dlg.FolderName;
+        LibraryStore.MigrateLegacyJobs(dlg.FolderName);
+        RefreshLibrary();
+        SettingsStatusMsg.Foreground = (Brush)FindResource("OkBrush");
+        SettingsStatusMsg.Text = $"Library folder updated to {dlg.FolderName}.";
     }
 
     private void SaveSettings_Click(object sender, RoutedEventArgs e)
     {
-        CommitProviderEditorToSettings();
-        SaveAllSettings();
-        RefreshProviderList();
-        UpdateActiveBrainBadge();
-        HeaderStatus.Text = "Settings saved";
-    }
+        if (SettingsProviderCombo.SelectedItem is not ProviderComboItem item) return;
+        var p = item.Provider;
+        var meta = AppSettings.Catalog[p];
+        var baseUrl = SettingsBaseUrlBox.Text.Trim();
 
-    private void SaveAllSettings()
-    {
+        if (!string.IsNullOrWhiteSpace(baseUrl) && !string.IsNullOrEmpty(meta.DefaultBaseUrl) &&
+            !string.Equals(baseUrl.TrimEnd('/'), meta.DefaultBaseUrl.TrimEnd('/'), StringComparison.OrdinalIgnoreCase))
+        {
+            var warn = MessageBox.Show(
+                $"You changed {meta.DisplayName}'s Base URL to:\n{baseUrl}\n\nYour API key will be sent to that server. Continue?",
+                "Custom Base URL Warning", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+            if (warn != MessageBoxResult.Yes) return;
+        }
+
+        _settings.ActiveProvider = p;
+        _settings.SetApiKey(p, SettingsApiKeyBox.Password);
+        var cfg = _settings.GetProviderConfig(p);
+        cfg.Model = string.IsNullOrWhiteSpace(SettingsModelCombo.Text) ? meta.FallbackModel : SettingsModelCombo.Text.Trim();
+        cfg.BaseUrl = string.IsNullOrWhiteSpace(baseUrl) ? meta.DefaultBaseUrl : baseUrl;
+
+        _settings.CustomViralInstructions = SettingsCustomPromptBox.Text.Trim();
         if (Enum.TryParse<GgmlType>((WhisperModelCombo.SelectedItem as ComboBoxItem)?.Content?.ToString(), out var wm))
             _settings.WhisperModel = wm;
         _settings.UseGpu = UseGpuCheck.IsChecked == true;
-        _settings.CustomViralInstructions = CustomInstructionsBox.Text.Trim();
-        _settings.DefaultPlatform = ParseCombo<TargetPlatform>(PlatformCombo, TargetPlatform.TikTok);
-        _settings.DefaultStyle = ParseCombo<ContentStyle>(StyleCombo, ContentStyle.GamingStream);
-        _settings.DefaultCaptionTheme = ParseCombo<CaptionTheme>(CaptionThemeCombo, CaptionTheme.ViralYellow);
+        _settings.FirstRunCompleted = true;
         _settings.Save();
-        PopulateDoctor(ToolLocator.Check());
+
+        LoadProviderIntoSettings(p);
+        UpdateSidebarAi();
+        RefreshDoctor();
+        SettingsStatusMsg.Foreground = (Brush)FindResource("OkBrush");
+        SettingsStatusMsg.Text = $"Saved. Active AI: {_settings.ActiveSummary()}.";
     }
 
-    private void OpenProviderKeyUrl_Click(object sender, RoutedEventArgs e)
+    private async void FetchLiveModels_Click(object sender, RoutedEventArgs e)
     {
-        var url = AppSettings.Catalog[_editingProvider].KeyUrl;
-        if (!string.IsNullOrWhiteSpace(url))
-            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
-    }
-
-    private async void FetchModels_Click(object sender, RoutedEventArgs e)
-    {
-        CommitProviderEditorToSettings();
+        if (SettingsProviderCombo.SelectedItem is not ProviderComboItem item) return;
+        var p = item.Provider;
         FetchModelsBtn.IsEnabled = false;
-        ApiTestStatus.Foreground = (Brush)FindResource("MutedBrush");
-        ApiTestStatus.Text = "Fetching live models…";
+        SettingsStatusMsg.Foreground = (Brush)FindResource("MutedText");
+        SettingsStatusMsg.Text = "Fetching live models & capabilities…";
         try
         {
-            var key = _settings.ResolveApiKey(_editingProvider);
-            var cfg = _settings.GetProviderConfig(_editingProvider);
-            var list = await AiProviderClient.FetchModelsAsync(_editingProvider, key, cfg.BaseUrl);
-            cfg.CachedModels = list;
+            var key = !string.IsNullOrWhiteSpace(SettingsApiKeyBox.Password) ? SettingsApiKeyBox.Password.Trim() : _settings.ResolveApiKey(p);
+            var list = await AiProviderClient.FetchModelsAsync(p, key, SettingsBaseUrlBox.Text.Trim());
+            var cfg = _settings.GetProviderConfig(p);
+            cfg.LiveModels = list;
+            cfg.ModelsFetchedUtc = DateTime.UtcNow;
+            var best = AiProviderClient.PickBestFallback(p, list);
+            if (!list.Any(m => string.Equals(m.Id, SettingsModelCombo.Text, StringComparison.OrdinalIgnoreCase)))
+                cfg.Model = best;
             _settings.Save();
-            ProviderModelCombo.ItemsSource = list;
-            if (!list.Contains(ProviderModelCombo.Text) && list.Count > 0) ProviderModelCombo.Text = list[0];
-            ApiTestStatus.Foreground = (Brush)FindResource("GreenBrush");
-            ApiTestStatus.Text = $"✓ Loaded {list.Count} model(s) for your key";
+
+            SettingsModelCombo.ItemsSource = list.Select(m => m.Id).ToList();
+            SettingsModelCombo.Text = cfg.Model;
+            UpdateCapabilitiesLabel(p, cfg.Model);
+            SettingsStatusMsg.Foreground = (Brush)FindResource("OkBrush");
+            SettingsStatusMsg.Text = $"Loaded {list.Count} live model(s) for {AppSettings.Catalog[p].DisplayName}.";
         }
         catch (Exception ex)
         {
-            ApiTestStatus.Foreground = (Brush)FindResource("RedBrush");
-            ApiTestStatus.Text = $"✕ {ex.Message}";
+            SettingsStatusMsg.Foreground = (Brush)FindResource("ErrBrush");
+            SettingsStatusMsg.Text = ex.Message;
         }
         finally
         {
-            FetchModelsBtn.IsEnabled = _editingProvider != AiProvider.Offline;
+            FetchModelsBtn.IsEnabled = p != AiProvider.Offline;
         }
     }
 
-    private async void TestApiKey_Click(object sender, RoutedEventArgs e)
+    private async void TestSettingsConnection_Click(object sender, RoutedEventArgs e)
     {
-        CommitProviderEditorToSettings();
-        TestKeyBtn.IsEnabled = false;
-        ApiTestStatus.Foreground = (Brush)FindResource("MutedBrush");
-        ApiTestStatus.Text = "Testing connection…";
-        var key = _settings.ResolveApiKey(_editingProvider);
-        var cfg = _settings.GetProviderConfig(_editingProvider);
-        var (ok, msg) = await AiProviderClient.TestConnectionAsync(_editingProvider, key, cfg.Model, cfg.BaseUrl);
-        ApiTestStatus.Foreground = (Brush)FindResource(ok ? "GreenBrush" : "RedBrush");
-        ApiTestStatus.Text = ok ? $"✓ {msg}" : $"✕ {msg}";
-        TestKeyBtn.IsEnabled = true;
+        if (SettingsProviderCombo.SelectedItem is not ProviderComboItem item) return;
+        SettingsTestBtn.IsEnabled = false;
+        SettingsStatusMsg.Foreground = (Brush)FindResource("MutedText");
+        SettingsStatusMsg.Text = "Testing connection…";
+        var p = item.Provider;
+        var key = !string.IsNullOrWhiteSpace(SettingsApiKeyBox.Password) ? SettingsApiKeyBox.Password.Trim() : _settings.ResolveApiKey(p);
+        var model = string.IsNullOrWhiteSpace(SettingsModelCombo.Text) ? AppSettings.Catalog[p].FallbackModel : SettingsModelCombo.Text.Trim();
+        var (ok, msg) = await AiProviderClient.TestConnectionAsync(p, key, model, SettingsBaseUrlBox.Text.Trim());
+        SettingsStatusMsg.Foreground = (Brush)FindResource(ok ? "OkBrush" : "ErrBrush");
+        SettingsStatusMsg.Text = msg;
+        SettingsTestBtn.IsEnabled = true;
     }
 
-    private void UpdateActiveBrainBadge()
+    private void SettingsGetKey_Click(object sender, RoutedEventArgs e)
+    {
+        if (SettingsProviderCombo.SelectedItem is ProviderComboItem item)
+        {
+            var url = AppSettings.Catalog[item.Provider].KeyUrl;
+            if (!string.IsNullOrWhiteSpace(url))
+                Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+        }
+    }
+
+    private void OpenWizardFromSettings_Click(object sender, RoutedEventArgs e) => OpenWizard();
+
+    private void UpdateSidebarAi()
     {
         var meta = AppSettings.Catalog[_settings.ActiveProvider];
         var cfg = _settings.GetProviderConfig(_settings.ActiveProvider);
-        ActiveBrainTitle.Text = meta.DisplayName;
-        ActiveBrainModel.Text = _settings.ActiveProvider == AiProvider.Offline ? "Local loudness + speed" : cfg.Model;
+        SidebarAiName.Text = meta.DisplayName;
+        SidebarAiSub.Text = _settings.ActiveProvider == AiProvider.Offline
+            ? "No key needed"
+            : (_settings.HasUsableProvider(_settings.ActiveProvider) ? cfg.Model : "Key needed · Click to set");
     }
 
-    // ==================== History & Doctor ====================
-
-    private void RefreshHistory()
-    {
-        var jobs = ClipPipeline.LoadRecentJobs(_settings);
-        HistoryList.ItemsSource = jobs.Select(j => new HistoryVm(j)).ToList();
-    }
-
-    private void HistoryList_DoubleClick(object sender, MouseButtonEventArgs e)
-    {
-        if (HistoryList.SelectedItem is HistoryVm vm)
-        {
-            LoadJobIntoReview(vm.Job);
-            NavReview.IsChecked = true;
-        }
-    }
+    private void RefreshDoctor() => PopulateDoctor(ToolLocator.Check());
 
     private void PopulateDoctor(IReadOnlyList<ToolStatus> tools)
     {
-        var green = (Brush)FindResource("GreenBrush");
-        var amber = (Brush)FindResource("AmberBrush");
+        var ok = (Brush)FindResource("OkBrush");
+        var warn = (Brush)FindResource("WarnBrush");
         DoctorList.ItemsSource = tools.Select(t => new
         {
-            Badge = t.Found ? "[OK]" : "[!!]",
-            BadgeColor = t.Found ? green : amber,
+            Badge = t.Found ? "OK" : "Setup",
+            BadgeColor = t.Found ? ok : warn,
             t.Name,
             Info = t.Found ? t.Path : t.Detail
         }).ToList();
     }
 
+    // ==================== First-Run Wizard ====================
+
+    private void OpenWizard()
+    {
+        _wizardStep = 1;
+        WizardLibraryBox.Text = _settings.ResolveLibraryFolder();
+        SelectProviderCombo(WizardProviderCombo, _settings.ActiveProvider);
+        WizardApiKeyBox.Password = _settings.ResolveApiKey(_settings.ActiveProvider);
+        UpdateWizardUi();
+        WizardOverlay.Visibility = Visibility.Visible;
+    }
+
+    private void UpdateWizardUi()
+    {
+        WizardStep1.Visibility = _wizardStep == 1 ? Visibility.Visible : Visibility.Collapsed;
+        WizardStep2.Visibility = _wizardStep == 2 ? Visibility.Visible : Visibility.Collapsed;
+        WizardStep3.Visibility = _wizardStep == 3 ? Visibility.Visible : Visibility.Collapsed;
+        WizardBackBtn.Visibility = _wizardStep > 1 ? Visibility.Visible : Visibility.Collapsed;
+
+        WizardStepIndicator.Text = _wizardStep switch
+        {
+            1 => "Step 1 of 3 — Choose your Library folder",
+            2 => "Step 2 of 3 — Choose your AI (or Offline mode)",
+            _ => "Step 3 of 3 — Test & finish"
+        };
+        WizardNextBtn.Content = _wizardStep == 3 ? "Finish Setup" : "Continue";
+
+        if (_wizardStep == 2) UpdateWizardProviderFields();
+        if (_wizardStep == 3)
+        {
+            var p = SelectedWizardProvider();
+            var meta = AppSettings.Catalog[p];
+            WizardSummaryText.Text = p == AiProvider.Offline
+                ? $"Library: {WizardLibraryBox.Text}\nAI Mode: Offline (no API key required — scores moments locally)."
+                : $"Library: {WizardLibraryBox.Text}\nAI Provider: {meta.DisplayName}\nClick Test AI Connection to confirm your key works, or finish now.";
+            WizardTestBtn.Visibility = p == AiProvider.Offline ? Visibility.Collapsed : Visibility.Visible;
+            WizardTestStatus.Text = "";
+        }
+    }
+
+    private AiProvider SelectedWizardProvider() =>
+        (WizardProviderCombo.SelectedItem as ProviderComboItem)?.Provider ?? AiProvider.Gemini;
+
+    private void WizardProviderCombo_SelectionChanged(object sender, SelectionChangedEventArgs e) => UpdateWizardProviderFields();
+
+    private void UpdateWizardProviderFields()
+    {
+        var p = SelectedWizardProvider();
+        var meta = AppSettings.Catalog[p];
+        bool offline = p == AiProvider.Offline;
+        WizardKeyPanel.Visibility = offline ? Visibility.Collapsed : Visibility.Visible;
+        WizardOfflineHint.Visibility = offline ? Visibility.Visible : Visibility.Collapsed;
+        WizardGetKeyBtn.Visibility = string.IsNullOrEmpty(meta.KeyUrl) ? Visibility.Collapsed : Visibility.Visible;
+        WizardKeyLabel.Text = $"{meta.DisplayName} API Key (encrypted with Windows DPAPI)";
+        WizardApiKeyBox.Password = _settings.ResolveApiKey(p);
+    }
+
+    private void WizardBrowseLibrary_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new OpenFolderDialog { Title = "Choose your PeakCut Library folder", InitialDirectory = WizardLibraryBox.Text };
+        if (dlg.ShowDialog() == true) WizardLibraryBox.Text = dlg.FolderName;
+    }
+
+    private void WizardGetKey_Click(object sender, RoutedEventArgs e)
+    {
+        var url = AppSettings.Catalog[SelectedWizardProvider()].KeyUrl;
+        if (!string.IsNullOrWhiteSpace(url))
+            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+    }
+
+    private async void WizardTest_Click(object sender, RoutedEventArgs e)
+    {
+        var p = SelectedWizardProvider();
+        var key = WizardApiKeyBox.Password.Trim();
+        WizardTestBtn.IsEnabled = false;
+        WizardTestStatus.Foreground = (Brush)FindResource("MutedText");
+        WizardTestStatus.Text = "Testing key & discovering live models…";
+
+        try
+        {
+            var cfg = _settings.GetProviderConfig(p);
+            var models = await AiProviderClient.FetchModelsAsync(p, key, cfg.BaseUrl);
+            if (models.Count > 0)
+            {
+                cfg.LiveModels = models;
+                cfg.Model = AiProviderClient.PickBestFallback(p, models);
+            }
+            var (ok, msg) = await AiProviderClient.TestConnectionAsync(p, key, cfg.Model, cfg.BaseUrl);
+            WizardTestStatus.Foreground = (Brush)FindResource(ok ? "OkBrush" : "ErrBrush");
+            WizardTestStatus.Text = ok ? $"✓ {msg} ({models.Count} live models found)" : msg;
+        }
+        catch (Exception ex)
+        {
+            WizardTestStatus.Foreground = (Brush)FindResource("ErrBrush");
+            WizardTestStatus.Text = ex.Message;
+        }
+        finally { WizardTestBtn.IsEnabled = true; }
+    }
+
+    private void WizardBack_Click(object sender, RoutedEventArgs e)
+    {
+        if (_wizardStep > 1) { _wizardStep--; UpdateWizardUi(); }
+    }
+
+    private void WizardNext_Click(object sender, RoutedEventArgs e)
+    {
+        if (_wizardStep < 3)
+        {
+            _wizardStep++;
+            UpdateWizardUi();
+            return;
+        }
+
+        // Commit wizard setup
+        var p = SelectedWizardProvider();
+        _settings.LibraryFolder = WizardLibraryBox.Text.Trim();
+        _settings.ActiveProvider = p;
+        if (p != AiProvider.Offline) _settings.SetApiKey(p, WizardApiKeyBox.Password);
+        _settings.FirstRunCompleted = true;
+        _settings.Save();
+
+        LibraryStore.MigrateLegacyJobs(_settings.ResolveLibraryFolder());
+        SettingsLibraryBox.Text = _settings.ResolveLibraryFolder();
+        SelectProviderCombo(SettingsProviderCombo, p);
+        LoadProviderIntoSettings(p);
+        UpdateSidebarAi();
+        RefreshLibrary();
+        RefreshDoctor();
+
+        WizardOverlay.Visibility = Visibility.Collapsed;
+
+        // If the user dropped a video before finishing setup, start it immediately now
+        if (!string.IsNullOrWhiteSpace(_pendingDroppedSource))
+        {
+            var queued = _pendingDroppedSource;
+            _pendingDroppedSource = null;
+            _ = RunJobAsync(queued);
+        }
+    }
+
+    // ==================== QA Screenshot Tour (--qa-capture) ====================
+
+    private async Task RunQaScreenshotTourAsync(string outDir)
+    {
+        Directory.CreateDirectory(outDir);
+
+        // 1. Blurred Loading Overlay
+        LoadingOverlay.Visibility = Visibility.Visible;
+        LoadingOverlay.Opacity = 1;
+        WorkspaceBlur.Radius = 24;
+        LoadingStatusText.Text = "Checking FFmpeg & media tools…";
+        LoadingBarFill.Width = 210;
+        await SaveWindowPngAsync(System.IO.Path.Combine(outDir, "01_loading.png"));
+
+        // Reveal workspace cleanly
+        WorkspaceBlur.Radius = 0;
+        LoadingOverlay.Visibility = Visibility.Collapsed;
+
+        // 2. First-Run Wizard
+        OpenWizard();
+        await SaveWindowPngAsync(System.IO.Path.Combine(outDir, "02_wizard.png"));
+        WizardOverlay.Visibility = Visibility.Collapsed;
+
+        // 3. Home screen
+        NavHome.IsChecked = true;
+        ShowScreen(ScreenHome);
+        await SaveWindowPngAsync(System.IO.Path.Combine(outDir, "03_home.png"));
+
+        // 4. Working screen (realistic in-progress state)
+        ResetWorkingScreen("Sample_Stream_Highlight.mp4");
+        OnPipelineEvent(new PipelineEvent(Stage.Fetch, StageState.Done, 1, "Sample_Stream_Highlight (75s ready)", 1.2));
+        OnPipelineEvent(new PipelineEvent(Stage.Transcribe, StageState.Done, 1, "218 words (Vulkan)", 4.8));
+        OnPipelineEvent(new PipelineEvent(Stage.Heat, StageState.Done, 1, "4 energy peak(s)", 0.1));
+        OnPipelineEvent(new PipelineEvent(Stage.Pick, StageState.Running, 0.5, "Finding the best moments…"));
+        WorkingEtaText.Text = "About 14s remaining";
+        ShowScreen(ScreenWorking);
+        await SaveWindowPngAsync(System.IO.Path.Combine(outDir, "04_working.png"));
+
+        // 5. Library screen
+        NavLibrary.IsChecked = true;
+        RefreshLibrary();
+        ShowScreen(ScreenLibrary);
+        await SaveWindowPngAsync(System.IO.Path.Combine(outDir, "05_library.png"));
+
+        // 6. Studio screen (open first real project in library if present)
+        var projects = LibraryStore.LoadProjects(_settings.ResolveLibraryFolder());
+        if (projects.Count > 0)
+        {
+            OpenInStudio(projects[0]);
+            await Task.Delay(700); // allow MediaElement to render first frame
+            ClipPlayer.Pause();
+            _isPlaying = false;
+            PlayPauseBtn.Content = "Play";
+            await SaveWindowPngAsync(System.IO.Path.Combine(outDir, "06_studio.png"));
+            StopPlayer();
+        }
+
+        // 7. Settings screen (Advanced collapsed + Advanced expanded)
+        NavSettings.IsChecked = true;
+        SettingsAdvancedExpander.IsExpanded = false;
+        ShowScreen(ScreenSettings);
+        await SaveWindowPngAsync(System.IO.Path.Combine(outDir, "07_settings.png"));
+
+        SettingsAdvancedExpander.IsExpanded = true;
+        await SaveWindowPngAsync(System.IO.Path.Combine(outDir, "08_settings_advanced.png"));
+    }
+
+    private async Task SaveWindowPngAsync(string filePath)
+    {
+        UpdateLayout();
+        await Task.Delay(180);
+        var dpi = VisualTreeHelper.GetDpi(this);
+        int w = Math.Max(1, (int)Math.Round(ActualWidth * dpi.DpiScaleX));
+        int h = Math.Max(1, (int)Math.Round(ActualHeight * dpi.DpiScaleY));
+        var rtb = new RenderTargetBitmap(w, h, dpi.PixelsPerInchX, dpi.PixelsPerInchY, PixelFormats.Pbgra32);
+        rtb.Render(this);
+        var encoder = new PngBitmapEncoder();
+        encoder.Frames.Add(BitmapFrame.Create(rtb));
+        await using var fs = File.Create(filePath);
+        encoder.Save(fs);
+    }
+
+    // ==================== Helpers & ViewModels ====================
+
     private static T ParseCombo<T>(ComboBox cb, T fallback) where T : struct, Enum =>
         Enum.TryParse<T>((cb.SelectedItem as ComboBoxItem)?.Content?.ToString(), true, out var v) ? v : fallback;
 
-    private static void SelectCombo(ComboBox cb, string value)
+    private static void SelectComboText(ComboBox cb, string value)
     {
         foreach (ComboBoxItem item in cb.Items)
             if (string.Equals(item.Content?.ToString(), value, StringComparison.OrdinalIgnoreCase))
             { cb.SelectedItem = item; return; }
     }
 
-    private sealed record ProviderListItem(AiProvider Provider, string DisplayName, string Tagline, Brush DotColor, string ActiveBadge);
-
-    private sealed class ClipVm(ClipResult clip)
+    private static void SelectProviderCombo(ComboBox cb, AiProvider p)
     {
-        public ClipResult Clip { get; } = clip;
-        public string ThumbnailPath => Clip.ThumbnailPath;
-        public string Title => Clip.Title;
-        public string Why => Clip.Why;
-        public string IndexLabel => $"#{Clip.Index:00}";
-        public string MetaLabel => $"{Clip.Duration:0}s · {Clip.Layout}";
-        public string ScoreLabel => $"{Clip.Score:0.0}";
-        public string StatusLabel => Clip.Status switch
-        {
-            ClipStatus.Approved => "✓ Approved",
-            ClipStatus.Rejected => "✕ Rejected",
-            _ => Clip.WatchedFraction >= 0.6 ? "Unlocked" : "🔒 Locked"
-        };
+        if (cb.ItemsSource is IEnumerable<ProviderComboItem> items)
+            cb.SelectedItem = items.FirstOrDefault(x => x.Provider == p);
     }
 
-    private sealed class HistoryVm(JobManifest job)
+    private sealed record ProviderComboItem(AiProvider Provider, string Label);
+
+    private sealed class LibraryRowVm(JobManifest manifest)
     {
-        public JobManifest Job { get; } = job;
-        public string Title => Job.Title;
-        public string Summary => $"{Job.Clips.Count} clip(s) · {Job.Platform} · {Job.TotalSeconds:0.0}s · {Job.AiProvider} · {Job.CreatedUtc.ToLocalTime():g}";
+        public JobManifest Manifest { get; } = manifest;
+        public string Title => Manifest.Title;
+        public string FirstThumb => Manifest.Clips.FirstOrDefault(c => File.Exists(c.ThumbnailPath))?.ThumbnailPath ?? "";
+        public string Meta => $"{Manifest.Clips.Count} clip(s) · {Manifest.CreatedUtc.ToLocalTime():yyyy-MM-dd HH:mm} · {Manifest.AiProvider}";
     }
 }

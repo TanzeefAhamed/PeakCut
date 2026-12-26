@@ -6,12 +6,22 @@ namespace PeakCut.App;
 
 public partial class App : Application
 {
+    public static string? QaCaptureDir { get; private set; }
+
     protected override void OnStartup(StartupEventArgs e)
     {
+        for (int i = 0; i < e.Args.Length; i++)
+        {
+            if (e.Args[i] == "--qa-capture" && i + 1 < e.Args.Length)
+                QaCaptureDir = e.Args[++i];
+        }
+
         DispatcherUnhandledException += (_, args) =>
         {
             LogCrash(args.Exception);
-            MessageBox.Show(args.Exception.ToString(), "PeakCut Startup Error", MessageBoxButton.OK, MessageBoxImage.Error);
+            MessageBox.Show(
+                $"PeakCut hit an unexpected error:\n\n{args.Exception.Message}\n\nDetails were saved to %LOCALAPPDATA%\\PeakCut\\crash.log.",
+                "PeakCut Error", MessageBoxButton.OK, MessageBoxImage.Error);
             args.Handled = true;
             Shutdown(1);
         };

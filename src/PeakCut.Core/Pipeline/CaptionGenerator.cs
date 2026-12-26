@@ -30,12 +30,13 @@ public static class CaptionGenerator
         var chunks = ChunkWords(words, maxWords: 3, maxChars: 18, maxGap: 0.45);
         int captionMarginV = layout == LayoutMode.Streamer ? 1050 : 480;
 
+        var resolvedTheme = theme == CaptionTheme.Auto ? CaptionTheme.ViralYellow : theme;
         // ASS colors are &H00BBGGRR
-        var (font, fontSize, borderStyle, outline, shadow, activeBgr, uppercase) = theme switch
+        var (font, fontSize, borderStyle, outline, shadow, activeBgr, uppercase) = resolvedTheme switch
         {
-            CaptionTheme.PeakBlue => ("Arial Black", 76, 1, 7, 3, "&H00FF6B2F&", true),      // #2F6BFF electric blue
+            CaptionTheme.PeakBlue => ("Arial Black", 76, 1, 7, 3, "&H00FE6432&", true),      // #3264FE peak blue
             CaptionTheme.HormoziGreen => ("Arial Black", 82, 1, 8, 4, "&H005EE522&", true),  // #22E55E neon green
-            CaptionTheme.CleanMinimal => ("Segoe UI Semibold", 62, 3, 14, 0, "&H0000E5FF&", false), // clean dark pill
+            CaptionTheme.CleanMinimal => ("Segoe UI Semibold", 62, 3, 14, 0, "&H0000E5FF&", false),
             _ => ("Arial Black", 76, 1, 7, 3, "&H0000E5FF&", true)                          // #FFE500 viral yellow
         };
 

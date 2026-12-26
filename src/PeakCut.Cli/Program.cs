@@ -49,9 +49,9 @@ internal static class Program
         }
 
         var s = AppSettings.Load();
-        Console.WriteLine($"\n  Active AI   : {s.ActiveSummary()}");
-        Console.WriteLine($"  Whisper     : {s.WhisperModel} ({s.WhisperQuantization}), GPU={s.UseGpu}");
-        Console.WriteLine($"  Jobs Folder : {s.ResolveOutputRoot()}");
+        Console.WriteLine($"\n  Active AI : {s.ActiveSummary()}");
+        Console.WriteLine($"  Whisper   : {s.WhisperModel} ({s.WhisperQuantization}), GPU={s.UseGpu}");
+        Console.WriteLine($"  Library   : {s.ResolveLibraryFolder()}");
         return 0;
     }
 
@@ -177,7 +177,7 @@ internal static class Program
         WriteColor($"Done in {manifest.TotalSeconds:0.0}s — {manifest.Clips.Count} clip(s) ready for {manifest.Platform}:", ConsoleColor.White);
         foreach (var c in manifest.Clips)
         {
-            WriteColor($"  #{c.Index:00} [{c.Score:0.0}/10] ", ConsoleColor.Yellow, newline: false);
+            WriteColor($"  #{c.Index:00} [{c.FormattedScore}] ", ConsoleColor.Yellow, newline: false);
             Console.WriteLine($"{c.Title} ({c.Duration:0}s, {c.Layout})");
             Console.WriteLine($"       Hook : {c.Hook}");
             Console.WriteLine($"       Tags : {c.Hashtags}");
