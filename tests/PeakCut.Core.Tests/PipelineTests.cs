@@ -216,5 +216,14 @@ public sealed class PipelineTests
             new ModelInfo("gpt-4.1-mini")
         ]);
         Assert.Equal("gpt-4.1-mini", best);
+
+        // Must ignore image/tts/robotics specialized models and pick stable text/multimodal Gemini
+        var bestGemini = AiProviderClient.PickBestFallback(AiProvider.Gemini, [
+            new ModelInfo("gemini-3-flash-image-preview"),
+            new ModelInfo("gemini-2.5-flash-preview-tts"),
+            new ModelInfo("gemini-robotics-er-1.5-preview"),
+            new ModelInfo("gemini-2.5-flash")
+        ]);
+        Assert.Equal("gemini-2.5-flash", bestGemini);
     }
 }

@@ -95,7 +95,7 @@ public static class AiProviderClient
                     if (name.StartsWith("models/")) name = name[7..];
                     var supportsGen = m.TryGetProperty("supportedGenerationMethods", out var methods)
                                       && methods.EnumerateArray().Any(x => x.GetString() == "generateContent");
-                    if (supportsGen && name.Contains("gemini", StringComparison.OrdinalIgnoreCase))
+                    if (supportsGen && IsUsableGeminiTextModel(name))
                         list.Add(InferCapabilities(AiProvider.Gemini, name));
                 }
             }
@@ -179,13 +179,35 @@ public static class AiProviderClient
         };
     }
 
-    /// <summary>Automatically picks the best available model from a live list (prefers fast multimodal flash/mini/sonnet models).</summary>
+    /// <summary>Excludes image-gen, TTS, live-audio, robotics, and embedding variants from general clip-picking models.</summary>
+    public static bool IsUsableGeminiTextModel(string modelId)
+    {
+        var id = modelId.ToLowerInvariant();
+        if (!id.Contains("gemini")) return false;
+        string[] excluded = ["image", "tts", "audio", "live", "embedding", "aqa", "robotics", "computer-use", "veo", "imagen", "lyria", "transcribe", "nano-banana", "deep-research"];
+        return !excluded.Any(id.Contains);
+    }
+
+    /// <summary>Automatically picks the best available model from a live list (prefers stable fast multimodal flash/mini/sonnet models).</summary>
     public static string PickBestFallback(AiProvider provider, IReadOnlyList<ModelInfo> models)
     {
         if (models.Count == 0) return AppSettings.Catalog[provider].FallbackModel;
+
+        if (provider == AiProvider.Gemini)
+        {
+            var clean = models.Where(m => IsUsableGeminiTextModel(m.Id)).ToList();
+            var pool = clean.Count > 0 ? clean : models.ToList();
+            // Prefer stable models over preview/exp, then newest flash/pro
+            var ordered = pool
+                .OrderByDescending(m => !m.Id.Contains("preview", StringComparison.OrdinalIgnoreCase) && !m.Id.Contains("exp", StringComparison.OrdinalIgnoreCase))
+                .ThenByDescending(m => m.Id.Contains("flash", StringComparison.OrdinalIgnoreCase) && !m.Id.Contains("lite", StringComparison.OrdinalIgnoreCase))
+                .ThenByDescending(m => m.Id, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            return ordered[0].Id;
+        }
+
         var preferred = provider switch
         {
-            AiProvider.Gemini => new[] { "gemini-3", "gemini-2.5-flash", "flash", "pro" },
             AiProvider.OpenAI => new[] { "gpt-4.1-mini", "gpt-5-mini", "gpt-4.1", "o4-mini" },
             AiProvider.Anthropic => new[] { "sonnet", "haiku", "opus" },
             AiProvider.Groq => new[] { "llama-3.3-70b", "qwen", "llama" },
@@ -219,7 +241,8 @@ public static class AiProviderClient
     {
         var urlBase = (string.IsNullOrWhiteSpace(baseUrl) ? AppSettings.Catalog[AiProvider.Gemini].DefaultBaseUrl : baseUrl).TrimEnd('/');
         var url = $"{urlBase}/models/{Uri.EscapeDataString(model)}:generateContent?key={Uri.EscapeDataString(apiKey.Trim())}";
-        var body = new
+
+        object bodyWithSystem = new
         {
             systemInstruction = new { parts = new[] { new { text = systemPrompt } } },
             contents = new[] { new { role = "user", parts = new[] { new { text = userPrompt } } } },
@@ -230,10 +253,32 @@ public static class AiProviderClient
             }
         };
 
-        using var resp = await Http.PostAsJsonAsync(url, body, ct);
+        using var resp = await Http.PostAsJsonAsync(url, bodyWithSystem, ct);
         var text = await resp.Content.ReadAsStringAsync(ct);
-        if (!resp.IsSuccessStatusCode)
+
+        // Some Gemini/Gemma models reject systemInstruction ("Developer instruction is not enabled for this model")
+        if ((int)resp.StatusCode == 400 &&
+            (text.Contains("Developer instruction", StringComparison.OrdinalIgnoreCase) ||
+             text.Contains("systemInstruction", StringComparison.OrdinalIgnoreCase) ||
+             text.Contains("JSON mode", StringComparison.OrdinalIgnoreCase)))
+        {
+            object bodyInline = new
+            {
+                contents = new[]
+                {
+                    new { role = "user", parts = new[] { new { text = $"{systemPrompt}\n\n{userPrompt}" } } }
+                },
+                generationConfig = new { temperature = 0.45 }
+            };
+            using var retryResp = await Http.PostAsJsonAsync(url, bodyInline, ct);
+            text = await retryResp.Content.ReadAsStringAsync(ct);
+            if (!retryResp.IsSuccessStatusCode)
+                throw new ToolException($"Gemini HTTP {(int)retryResp.StatusCode}: {Shorten(text, 220)}");
+        }
+        else if (!resp.IsSuccessStatusCode)
+        {
             throw new ToolException($"Gemini HTTP {(int)resp.StatusCode}: {Shorten(text, 220)}");
+        }
 
         using var doc = JsonDocument.Parse(text);
         return doc.RootElement
