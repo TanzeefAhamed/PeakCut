@@ -88,12 +88,21 @@ public static class ToolLocator
                  {
                      ("FFmpeg", "ffmpeg", "winget install Gyan.FFmpeg"),
                      ("yt-dlp", "yt-dlp", "downloaded automatically on first link"),
-                     ("Gemini CLI", "gemini", "npm install -g @google/gemini-cli"),
                  })
         {
             var p = Find(exe);
             list.Add(new ToolStatus(name, p != null, p, p != null ? "ready" : hint));
         }
+
+        var settings = AppSettings.Load();
+        var hasKey = !string.IsNullOrWhiteSpace(settings.GeminiApiKey)
+                     || !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("GEMINI_API_KEY"))
+                     || !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("GOOGLE_API_KEY"));
+        list.Add(new ToolStatus(
+            "Gemini API",
+            hasKey,
+            hasKey ? $"configured ({settings.GeminiModel})" : null,
+            hasKey ? "ready" : "get a free key at aistudio.google.com/apikey (or use Offline mode)"));
         return list;
     }
 }

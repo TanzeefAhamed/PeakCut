@@ -412,19 +412,21 @@
 
                                     <TextBlock Text="Provider" FontSize="12.5" Foreground="{StaticResource MutedBrush}" Margin="0,0,0,4"/>
                                     <ComboBox x:Name="ProviderCombo" Height="34" Margin="0,0,0,12">
-                                        <ComboBoxItem Content="GeminiCli" ToolTip="Uses your Google / Gemini Pro subscription ($0 extra)"/>
-                                        <ComboBoxItem Content="GeminiApi" ToolTip="Uses a Gemini API key from AI Studio"/>
-                                        <ComboBoxItem Content="Offline" ToolTip="Local loudness + talking speed picker (no AI)"/>
+                                        <ComboBoxItem Content="GeminiApi" ToolTip="Free Gemini API key from Google AI Studio (recommended)"/>
+                                        <ComboBoxItem Content="Offline" ToolTip="Local loudness + talking speed picker (no API key needed)"/>
+                                        <ComboBoxItem Content="GeminiCli" ToolTip="Gemini CLI (Enterprise / Google Cloud accounts)"/>
                                     </ComboBox>
 
                                     <TextBlock Text="Gemini Model" FontSize="12.5" Foreground="{StaticResource MutedBrush}" Margin="0,0,0,4"/>
                                     <TextBox x:Name="GeminiModelBox" Style="{StaticResource StudioTextBox}" Margin="0,0,0,12"/>
 
-                                    <TextBlock Text="Gemini API Key (optional fallback if not using Gemini CLI)" FontSize="12.5" Foreground="{StaticResource MutedBrush}" Margin="0,0,0,4"/>
+                                    <TextBlock Text="Gemini API Key (free tier at aistudio.google.com/apikey)" FontSize="12.5" Foreground="{StaticResource MutedBrush}" Margin="0,0,0,4"/>
                                     <TextBox x:Name="GeminiKeyBox" Style="{StaticResource StudioTextBox}" Margin="0,0,0,12"/>
 
                                     <StackPanel Orientation="Horizontal">
-                                        <Button Content="Sign in to Gemini CLI (Pro)" Style="{StaticResource GhostButton}" Click="SignInGeminiCli_Click"/>
+                                        <Button Content="Get Free API Key (AI Studio)" Style="{StaticResource GhostButton}" Margin="0,0,8,0" Click="OpenAiStudio_Click"/>
+                                        <Button x:Name="TestKeyBtn" Content="Test API Key" Style="{StaticResource GhostButton}" Click="TestApiKey_Click"/>
+                                        <TextBlock x:Name="ApiTestStatus" VerticalAlignment="Center" Margin="12,0,0,0" FontSize="12.5" Foreground="{StaticResource MutedBrush}"/>
                                     </StackPanel>
                                 </StackPanel>
                             </Border>

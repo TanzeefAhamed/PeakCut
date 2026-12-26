@@ -90,7 +90,33 @@ public static class ClipPicker
         progress(0.4, "Scoring hype peaks locally…");
         var offline = PickOffline(transcript, heat, job);
         progress(1.0, $"Heat picker selected {offline.Count} clip(s)");
-        return new PickResult(offline, "Local Heat Picker");
+        var note = provider == AiProvider.GeminiApi && string.IsNullOrWhiteSpace(ResolveApiKey(settings))
+            ? "Add a free Gemini API key in Settings (aistudio.google.com/apikey) for AI titles & hooks."
+            : null;
+        return new PickResult(offline, "Local Heat Picker", note);
+    }
+
+    /// <summary>Quick connectivity test for the Settings screen.</summary>
+    public static async Task<(bool Ok, string Message)> TestApiKeyAsync(string apiKey, string model, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(apiKey))
+            return (false, "Paste a Gemini API key first.");
+        try
+        {
+            var url = $"https://generativelanguage.googleapis.com/v1beta/models/{Uri.EscapeDataString(model)}:generateContent?key={Uri.EscapeDataString(apiKey.Trim())}";
+            var body = new
+            {
+                contents = new[] { new { role = "user", parts = new[] { new { text = "Reply with OK" } } } }
+            };
+            using var resp = await Http.PostAsJsonAsync(url, body, ct);
+            if (resp.IsSuccessStatusCode) return (true, $"Connected to {model}!");
+            var err = await resp.Content.ReadAsStringAsync(ct);
+            return (false, $"HTTP {(int)resp.StatusCode}: {Shorten(err, 120)}");
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
     }
 
     private static string? ResolveApiKey(AppSettings s) =>

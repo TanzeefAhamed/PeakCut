@@ -453,12 +453,28 @@ public partial class MainWindow : Window
         _settings.GeminiApiKey = GeminiKeyBox.Text.Trim();
         _settings.UseGpu = UseGpuCheck.IsChecked == true;
         _settings.Save();
+        PopulateDoctor(ToolLocator.Check());
         HeaderStatus.Text = "Settings saved";
     }
 
-    private void SignInGeminiCli_Click(object sender, RoutedEventArgs e)
+    private void OpenAiStudio_Click(object sender, RoutedEventArgs e)
     {
-        Process.Start(new ProcessStartInfo("cmd.exe", "/k gemini") { UseShellExecute = true });
+        Process.Start(new ProcessStartInfo("https://aistudio.google.com/apikey") { UseShellExecute = true });
+    }
+
+    private async void TestApiKey_Click(object sender, RoutedEventArgs e)
+    {
+        TestKeyBtn.IsEnabled = false;
+        ApiTestStatus.Foreground = (Brush)FindResource("MutedBrush");
+        ApiTestStatus.Text = "Testing connection…";
+        var key = string.IsNullOrWhiteSpace(GeminiKeyBox.Text)
+            ? Environment.GetEnvironmentVariable("GEMINI_API_KEY") ?? ""
+            : GeminiKeyBox.Text.Trim();
+        var model = string.IsNullOrWhiteSpace(GeminiModelBox.Text) ? "gemini-3.8-flash" : GeminiModelBox.Text.Trim();
+        var (ok, msg) = await ClipPicker.TestApiKeyAsync(key, model);
+        ApiTestStatus.Foreground = (Brush)FindResource(ok ? "GreenBrush" : "RedBrush");
+        ApiTestStatus.Text = ok ? $"✓ {msg}" : $"✕ {msg}";
+        TestKeyBtn.IsEnabled = true;
     }
 
     private void PopulateDoctor(IReadOnlyList<ToolStatus> tools)

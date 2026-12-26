@@ -67,7 +67,7 @@ PeakCut.sln
 ### Prerequisites
 - Windows 10/11 with [.NET 10 SDK](https://dotnet.microsoft.com/download)
 - [FFmpeg](https://www.gyan.dev/ffmpeg/builds/) on `PATH` (`winget install Gyan.FFmpeg`)
-- Optional (for $0 Gemini Pro picking): [Gemini CLI](https://github.com/google-gemini/gemini-cli) (`npm install -g @google/gemini-cli`, then run `gemini` once to sign in)
+- **Free Gemini API Key** from [Google AI Studio](https://aistudio.google.com/apikey) — paste it in **Settings** (or set `GEMINI_API_KEY`), or run in **Offline** local-heat mode with zero API key.
 - `yt-dlp` and the OpenCV Haar cascade download automatically on first use.
 
 ### Run the Desktop App

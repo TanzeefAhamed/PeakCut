@@ -7,7 +7,7 @@ namespace PeakCut.Core;
 
 public sealed class AppSettings
 {
-    public AiProvider Provider { get; set; } = AiProvider.GeminiCli;
+    public AiProvider Provider { get; set; } = AiProvider.GeminiApi;
     public string GeminiApiKey { get; set; } = "";
     public string GeminiModel { get; set; } = "gemini-3.8-flash";
     public GgmlType WhisperModel { get; set; } = GgmlType.LargeV3Turbo;
