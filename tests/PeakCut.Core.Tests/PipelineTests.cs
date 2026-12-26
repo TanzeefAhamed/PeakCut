@@ -225,5 +225,13 @@ public sealed class PipelineTests
             new ModelInfo("gemini-2.5-flash")
         ]);
         Assert.Equal("gemini-2.5-flash", bestGemini);
+
+        var probe = AiProviderClient.BuildProbeOrder(AiProvider.Gemini, "gemini-flash-latest", [
+            new ModelInfo("gemini-2.0-flash"),
+            new ModelInfo("gemini-2.5-flash-lite"),
+            new ModelInfo("gemini-2.5-flash")
+        ]);
+        Assert.Equal("gemini-2.5-flash", probe[0]);
+        Assert.Equal("gemini-2.5-flash-lite", probe[1]);
     }
 }

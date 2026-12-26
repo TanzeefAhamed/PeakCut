@@ -866,13 +866,20 @@ public partial class MainWindow : Window
         if (SettingsProviderCombo.SelectedItem is not ProviderComboItem item) return;
         SettingsTestBtn.IsEnabled = false;
         SettingsStatusMsg.Foreground = (Brush)FindResource("MutedText");
-        SettingsStatusMsg.Text = "Testing connection…";
+        SettingsStatusMsg.Text = "Testing connection & finding best active model…";
         var p = item.Provider;
         var key = !string.IsNullOrWhiteSpace(SettingsApiKeyBox.Password) ? SettingsApiKeyBox.Password.Trim() : _settings.ResolveApiKey(p);
+        var cfg = _settings.GetProviderConfig(p);
         var model = string.IsNullOrWhiteSpace(SettingsModelCombo.Text) ? AppSettings.Catalog[p].FallbackModel : SettingsModelCombo.Text.Trim();
-        var (ok, msg) = await AiProviderClient.TestConnectionAsync(p, key, model, SettingsBaseUrlBox.Text.Trim());
+        var (ok, chosen, msg) = await AiProviderClient.FindWorkingModelAsync(p, key, model, SettingsBaseUrlBox.Text.Trim(), cfg.LiveModels);
+        if (ok)
+        {
+            cfg.Model = chosen;
+            SettingsModelCombo.Text = chosen;
+            UpdateCapabilitiesLabel(p, chosen);
+        }
         SettingsStatusMsg.Foreground = (Brush)FindResource(ok ? "OkBrush" : "ErrBrush");
-        SettingsStatusMsg.Text = msg;
+        SettingsStatusMsg.Text = ok ? $"✓ {msg}" : msg;
         SettingsTestBtn.IsEnabled = true;
     }
 
@@ -998,9 +1005,10 @@ public partial class MainWindow : Window
             if (models.Count > 0)
             {
                 cfg.LiveModels = models;
-                cfg.Model = AiProviderClient.PickBestFallback(p, models);
+                cfg.ModelsFetchedUtc = DateTime.UtcNow;
             }
-            var (ok, msg) = await AiProviderClient.TestConnectionAsync(p, key, cfg.Model, cfg.BaseUrl);
+            var (ok, chosen, msg) = await AiProviderClient.FindWorkingModelAsync(p, key, cfg.Model, cfg.BaseUrl, models);
+            if (ok) cfg.Model = chosen;
             WizardTestStatus.Foreground = (Brush)FindResource(ok ? "OkBrush" : "ErrBrush");
             WizardTestStatus.Text = ok ? $"✓ {msg} ({models.Count} live models found)" : msg;
         }

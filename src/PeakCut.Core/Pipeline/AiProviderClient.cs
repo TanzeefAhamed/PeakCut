@@ -34,6 +34,74 @@ public static class AiProviderClient
         };
     }
 
+    /// <summary>
+    /// Tests candidate models in ranked order and automatically locks onto the first model that
+    /// actually responds 200 OK for this API key (skips free-tier "limit: 0" models automatically).
+    /// </summary>
+    public static async Task<(bool Ok, string ModelUsed, string Message)> FindWorkingModelAsync(
+        AiProvider provider,
+        string apiKey,
+        string preferredModel,
+        string baseUrl,
+        IReadOnlyList<ModelInfo> liveModels,
+        CancellationToken ct = default)
+    {
+        if (provider == AiProvider.Offline)
+            return (true, "local-heat", "Offline mode is ready — no API key needed.");
+
+        var meta = AppSettings.Catalog[provider];
+        if (meta.RequiresApiKey && string.IsNullOrWhiteSpace(apiKey))
+            return (false, preferredModel, $"Paste your {meta.DisplayName} API key first, or switch to Offline mode.");
+
+        var candidates = BuildProbeOrder(provider, preferredModel, liveModels);
+        string lastErr = "";
+
+        foreach (var candidate in candidates.Take(5))
+        {
+            var (ok, msg) = await TestConnectionAsync(provider, apiKey, candidate, baseUrl, ct);
+            if (ok)
+                return (true, candidate, msg);
+
+            lastErr = $"{candidate}: {msg}";
+            if (msg.Contains("rejected the API key", StringComparison.OrdinalIgnoreCase) ||
+                msg.Contains("Could not reach", StringComparison.OrdinalIgnoreCase))
+                return (false, candidate, msg);
+        }
+
+        return (false, candidates.FirstOrDefault() ?? preferredModel,
+            $"Your {meta.DisplayName} key was accepted, but none of the auto-tested models had available quota ({Shorten(lastErr, 150)}). Try picking a different model in Settings → Advanced, or use a free Groq key / Offline mode.");
+    }
+
+    public static List<string> BuildProbeOrder(AiProvider provider, string preferredModel, IReadOnlyList<ModelInfo> liveModels)
+    {
+        var order = new List<string>();
+        void Add(string? m)
+        {
+            if (!string.IsNullOrWhiteSpace(m) && !order.Contains(m, StringComparer.OrdinalIgnoreCase))
+                order.Add(m);
+        }
+
+        if (provider == AiProvider.Gemini)
+        {
+            var usable = liveModels.Where(m => IsUsableGeminiTextModel(m.Id)).Select(m => m.Id).ToList();
+            string[] freeFriendly = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-2.0-flash-lite", "gemini-2.5-pro"];
+            foreach (var f in freeFriendly)
+            {
+                var hit = usable.FirstOrDefault(u => string.Equals(u, f, StringComparison.OrdinalIgnoreCase));
+                if (hit != null) Add(hit);
+            }
+            foreach (var u in usable.Where(u => !u.Contains("preview", StringComparison.OrdinalIgnoreCase) && !u.Contains("exp", StringComparison.OrdinalIgnoreCase)))
+                Add(u);
+            foreach (var u in usable)
+                Add(u);
+        }
+
+        Add(preferredModel);
+        foreach (var m in liveModels) Add(m.Id);
+        Add(AppSettings.Catalog[provider].FallbackModel);
+        return order;
+    }
+
     public static async Task<(bool Ok, string Message)> TestConnectionAsync(
         AiProvider provider,
         string apiKey,
